@@ -1232,12 +1232,11 @@ def build_final_config(
         proxy_groups.append(
             {
                 "name": g_name,
-                "type": "url-test",
+                "type": "fallback",
                 "proxies": by_country[cc_label],
                 "url": health_url,
                 "expected-status": "204",
                 "interval": 120,
-                "tolerance": 50,
                 "timeout": max_latency_ms,
                 "lazy": True,
             }
@@ -1350,12 +1349,11 @@ def build_unfiltered_config(
         proxy_groups.append(
             {
                 "name": f"{cc_label}-全部",
-                "type": "url-test",
+                "type": "fallback",
                 "proxies": by_country[cc_label],
                 "url": health_url,
                 "expected-status": "204",
                 "interval": 120,
-                "tolerance": 50,
                 "timeout": max_latency_ms,
                 "lazy": True,
             }
