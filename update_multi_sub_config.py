@@ -1186,12 +1186,23 @@ def build_final_config(
 
     countries = sorted(by_country.keys())
     country_group_names = [f"{cc_label}-可用" for cc_label in countries]
+    health_url = "https://www.gstatic.com/generate_204"
 
     proxy_groups: List[Dict[str, Any]] = [
         {
             "name": "可用组",
             "type": "select",
-            "proxies": ["手动选国家", "全节点自动", "手动选节点"] + country_group_names,
+            "proxies": ["故障转移(速度优先)", "手动选国家", "全节点自动", "手动选节点"] + country_group_names,
+        },
+        {
+            "name": "故障转移(速度优先)",
+            "type": "fallback",
+            "proxies": all_valid_names,
+            "url": health_url,
+            "expected-status": "204",
+            "interval": 120,
+            "timeout": max_latency_ms,
+            "lazy": True,
         },
         {
             "name": "手动选国家",
@@ -1202,10 +1213,12 @@ def build_final_config(
             "name": "全节点自动",
             "type": "url-test",
             "proxies": all_valid_names,
-            "url": "https://www.cloudflare.com/cdn-cgi/trace",
-            "interval": 300,
+            "url": health_url,
+            "expected-status": "204",
+            "interval": 120,
             "tolerance": 50,
             "timeout": max_latency_ms,
+            "lazy": True,
         },
         {
             "name": "手动选节点",
@@ -1221,10 +1234,12 @@ def build_final_config(
                 "name": g_name,
                 "type": "url-test",
                 "proxies": by_country[cc_label],
-                "url": "https://www.cloudflare.com/cdn-cgi/trace",
-                "interval": 300,
+                "url": health_url,
+                "expected-status": "204",
+                "interval": 120,
                 "tolerance": 50,
                 "timeout": max_latency_ms,
+                "lazy": True,
             }
         )
 
@@ -1290,12 +1305,23 @@ def build_unfiltered_config(
 
     countries = sorted(by_country.keys())
     country_group_names = [f"{cc_label}-全部" for cc_label in countries]
+    health_url = "https://www.gstatic.com/generate_204"
 
     proxy_groups: List[Dict[str, Any]] = [
         {
             "name": "全部节点",
             "type": "select",
-            "proxies": ["手动选国家", "全节点自动", "手动选节点"] + country_group_names,
+            "proxies": ["故障转移(速度优先)", "手动选国家", "全节点自动", "手动选节点"] + country_group_names,
+        },
+        {
+            "name": "故障转移(速度优先)",
+            "type": "fallback",
+            "proxies": all_names,
+            "url": health_url,
+            "expected-status": "204",
+            "interval": 120,
+            "timeout": max_latency_ms,
+            "lazy": True,
         },
         {
             "name": "手动选国家",
@@ -1306,10 +1332,12 @@ def build_unfiltered_config(
             "name": "全节点自动",
             "type": "url-test",
             "proxies": all_names,
-            "url": "https://www.cloudflare.com/cdn-cgi/trace",
-            "interval": 300,
+            "url": health_url,
+            "expected-status": "204",
+            "interval": 120,
             "tolerance": 50,
             "timeout": max_latency_ms,
+            "lazy": True,
         },
         {
             "name": "手动选节点",
@@ -1324,10 +1352,12 @@ def build_unfiltered_config(
                 "name": f"{cc_label}-全部",
                 "type": "url-test",
                 "proxies": by_country[cc_label],
-                "url": "https://www.cloudflare.com/cdn-cgi/trace",
-                "interval": 300,
+                "url": health_url,
+                "expected-status": "204",
+                "interval": 120,
                 "tolerance": 50,
                 "timeout": max_latency_ms,
+                "lazy": True,
             }
         )
 
