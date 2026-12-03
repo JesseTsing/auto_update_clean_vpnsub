@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -32,11 +33,26 @@ DEFAULT_PROBE_URLS: List[str] = [
     "https://www.cloudflare.com/cdn-cgi/trace",
     "https://www.gstatic.com/generate_204",
     "https://www.googlevideo.com/generate_204",
-    "https://www.apple.com/library/test/success.html",
-    "http://www.msftconnecttest.com/connecttest.txt",
 ]
 
-DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=2000000"
+DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+
+
+def _resolve_mihomo_path(mihomo_arg: str) -> str:
+    raw = (mihomo_arg or "").strip() or "mihomo"
+    if os.path.isfile(raw):
+        return os.path.abspath(raw)
+    found_in_path = shutil.which(raw)
+    if found_in_path:
+        return found_in_path
+    if os.path.basename(raw).lower() in ("mihomo", "mihomo.exe"):
+        search_dirs = [os.path.dirname(os.path.abspath(__file__)), os.getcwd()]
+        for d in search_dirs:
+            for cand_name in ("mihomo.exe", "mihomo"):
+                cand = os.path.join(d, cand_name)
+                if os.path.isfile(cand):
+                    return cand
+    return raw
 
 COUNTRY_CN_NAMES: Dict[str, str] = {
     "AD": "安道尔", "AE": "阿联酋", "AF": "阿富汗", "AG": "安提瓜和巴布达", "AI": "安圭拉",
@@ -611,6 +627,14 @@ def load_history(path: str) -> Dict[str, Any]:
                     cur["last_ok"] = max(float(cur.get("last_ok") or 0.0), float(entry.get("last_ok") or 0.0))
                     cur["last_attempt"] = max(float(cur.get("last_attempt") or 0.0), float(entry.get("last_attempt") or 0.0))
                     cur["fail_count"] = min(int(cur.get("fail_count") or 0), int(entry.get("fail_count") or 0))
+                    fok_cur = float(cur.get("last_filtered_ok") or 0.0)
+                    fok_new = float(entry.get("last_filtered_ok") or 0.0)
+                    if fok_new > fok_cur:
+                        cur["last_filtered_ok"] = fok_new
+                        if "last_latency_ms" in entry:
+                            cur["last_latency_ms"] = entry["last_latency_ms"]
+                        if "last_speed_kbps" in entry:
+                            cur["last_speed_kbps"] = entry["last_speed_kbps"]
                     if not cur.get("country_code") and entry.get("country_code"):
                         cur["country_code"] = entry["country_code"]
         return {
@@ -1113,21 +1137,40 @@ def probe_single_node(
     }
 
 
+def _node_perf_sort_key(latency_ms: int, speed_kbps: float, from_history: bool = False) -> tuple:
+    lat = max(int(latency_ms), 1)
+    spd = float(speed_kbps or 0.0)
+    has_speed = 0 if spd > 0 else 1
+    score = -(spd / max(float(lat), 50.0)) if spd > 0 else 0.0
+    return (1 if from_history else 0, has_speed, score, lat)
+
+
 def build_final_config(
     valid_results: List[Dict[str, Any]],
     max_latency_ms: int,
     client_mixed_port: int,
+    max_nodes: int = 1000,
 ) -> Dict[str, Any]:
-    valid_results.sort(key=lambda x: x["latency_ms"])
+    filtered_items = [
+        item for item in valid_results
+        if str(item.get("country_code") or "").strip().upper() != "CN"
+    ]
+    filtered_items.sort(
+        key=lambda x: _node_perf_sort_key(
+            x["latency_ms"],
+            float(x.get("speed_kbps") or 0.0),
+            bool(x.get("from_history")),
+        )
+    )
+    if max_nodes > 0:
+        filtered_items = filtered_items[:max_nodes]
 
     final_proxies: List[Dict[str, Any]] = []
     by_country: Dict[str, List[str]] = {}
     all_valid_names: List[str] = []
 
-    for idx, item in enumerate(valid_results, start=1):
+    for idx, item in enumerate(filtered_items, start=1):
         cc = str(item.get("country_code") or "").strip().upper()
-        if cc == "CN":
-            continue
         cc_label = format_country_label(cc)
         lat = item["latency_ms"]
         spd = float(item.get("speed_kbps") or 0.0)
@@ -1212,6 +1255,7 @@ def build_unfiltered_config(
     max_latency_ms: int,
     client_mixed_port: int,
     country_map: Optional[Dict[str, str]] = None,
+    max_nodes: int = 1000,
 ) -> Dict[str, Any]:
     all_proxies: List[Dict[str, Any]] = []
     all_names: List[str] = []
@@ -1227,6 +1271,8 @@ def build_unfiltered_config(
             cc = infer_country_code_from_name(orig_name)
         if cc == "CN":
             continue
+        if max_nodes > 0 and len(all_proxies) >= max_nodes:
+            break
         p = dict(orig_p)
         cc_label = format_country_label(cc)
         base_labeled = f"[{cc_label}] {orig_name}"
@@ -1642,6 +1688,49 @@ def _publish_to_gist_and_report(
         print(f"提示：建议将 GIST_ID={gist_info['id']} 写入环境变量，后续运行将直接覆盖更新同一 Gist。")
 
 
+def merge_history_valid_results(
+    valid_results: List[Dict[str, Any]],
+    history_nodes: Dict[str, Any],
+    now_ts: float,
+    ttl_sec: float,
+    default_latency_ms: int,
+) -> int:
+    """将历史库中在 TTL 期限内曾通过筛选的节点合并进 valid_results（去重并跳过 CN 节点）。"""
+    valid_fps = {_proxy_fingerprint(item["node"]) for item in valid_results if isinstance(item.get("node"), dict)}
+    merged_count = 0
+    for fp, entry in history_nodes.items():
+        if fp in valid_fps or not isinstance(entry, dict):
+            continue
+        node = entry.get("node")
+        if not isinstance(node, dict) or not is_valid_proxy_node(node):
+            continue
+        last_fok = float(entry["last_filtered_ok"]) if "last_filtered_ok" in entry else float(entry.get("last_ok") or 0.0)
+        if last_fok <= 0:
+            continue
+        if ttl_sec > 0 and (now_ts - last_fok) > ttl_sec:
+            continue
+        raw_name = re.sub(r"[\r\n]+", " ", str(node.get("name") or "")).strip() or "node"
+        cc = str(entry.get("country_code") or "").strip().upper()
+        if not cc or cc in ("UN", "XX"):
+            cc = infer_country_code_from_name(raw_name)
+        if is_cn_node(node, cc):
+            continue
+        valid_results.append(
+            {
+                "node": dict(node),
+                "raw_name": raw_name,
+                "latency_ms": int(entry.get("last_latency_ms") or default_latency_ms),
+                "speed_kbps": float(entry.get("last_speed_kbps") or 0.0),
+                "country_code": cc or "UN",
+                "ip": "",
+                "from_history": True,
+            }
+        )
+        valid_fps.add(fp)
+        merged_count += 1
+    return merged_count
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1672,7 +1761,7 @@ def main() -> None:
 
     grp_basic = parser.add_argument_group("1. 订阅来源与基础设置")
     grp_basic.add_argument("--sub", action="append", default=[], help="订阅链接（支持 YAML / Base64 / 分享链接，可多次传入；使用 --push-local 或历史库已有订阅时可省略）")
-    grp_basic.add_argument("--mihomo", default="mihomo", help="Mihomo 内核可执行文件路径（默认：mihomo）")
+    grp_basic.add_argument("--mihomo", default="mihomo", help="Mihomo 内核可执行文件路径（默认：mihomo，找不到时自动探测脚本同目录）")
     grp_basic.add_argument("--ua", default="ClashMeta", help="拉取订阅时使用的 User-Agent（默认：ClashMeta）")
     grp_basic.add_argument("--sub-retries", type=int, default=3, help="单个订阅拉取遇到网络抖动/5xx/限流时的最大重试次数（默认：3）")
     grp_basic.add_argument("--client-port", type=int, default=7890, help="输出 YAML 配置中的 mixed-port（默认：7890）")
@@ -1684,15 +1773,16 @@ def main() -> None:
     grp_out.add_argument("--v2rayn-out", default="v2rayn_filtered.txt", help="输出过滤后可用节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_filtered.txt）")
     grp_out.add_argument("--raw-out", default="mihomo_all.yaml", help="输出过滤前历史全量节点 YAML 路径；设为空字符串 \"\" 可禁用（默认：mihomo_all.yaml）")
     grp_out.add_argument("--raw-v2rayn-out", default="v2rayn_all.txt", help="输出过滤前历史全量节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_all.txt）")
+    grp_out.add_argument("--max-nodes", type=int, default=1000, help="filtered 与 all 输出文件各自最多保留的节点数（按速度与延迟排名截取前 N 名，设 <= 0 不限制；默认：1000）")
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
-    grp_probe.add_argument("--workers", type=int, default=8, help="并发检测线程数，每线程独占独立本地端口（默认：8，建议 4~16）")
+    grp_probe.add_argument("--workers", type=int, default=16, help="并发检测线程数，每线程独占独立本地端口（默认：16，建议 8~32）")
     grp_probe.add_argument("--max-latency", type=int, default=2500, help="单次请求最大允许真实延迟，单位 ms（默认：2500）")
-    grp_probe.add_argument("--timeout", type=float, default=4.0, help="单节点单次网址请求超时时间，单位秒（默认：4.0）")
-    grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；并行检测，任一网址延迟达标即选入；默认测 Cloudflare/Gstatic/GoogleVideo/Apple/MSFT）")
-    grp_probe.add_argument("--min-speed", type=float, default=500.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：500.0）")
+    grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
+    grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；并行检测，任一网址延迟达标即选入；默认测 Cloudflare/Gstatic/GoogleVideo）")
+    grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
     grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速文件 URL（默认：{DEFAULT_SPEED_URL}）")
-    grp_probe.add_argument("--speed-timeout", type=float, default=10.0, help="单节点下载测速总超时时间，单位秒（默认：10.0）")
+    grp_probe.add_argument("--speed-timeout", type=float, default=8.0, help="单节点下载测速总超时时间，单位秒（默认：8.0）")
 
     grp_hist = parser.add_argument_group("4. 本地历史库与手动清理订阅")
     grp_hist.add_argument("--history-file", default="sub_node_history.json", help="本地历史订阅与节点库 JSON 文件路径；设为空字符串 \"\" 可禁用历史功能（默认：sub_node_history.json）")
@@ -1940,11 +2030,12 @@ def main() -> None:
     with open(temp_cfg_path, "w", encoding="utf-8") as f:
         dump_yaml_no_alias(temp_cfg, f)
 
+    mihomo_bin = _resolve_mihomo_path(args.mihomo)
     quarantined_count = 0
     for _ in range(100):
         try:
             chk = subprocess.run(
-                [args.mihomo, "-t", "-f", temp_cfg_path],
+                [mihomo_bin, "-t", "-f", temp_cfg_path],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1982,7 +2073,7 @@ def main() -> None:
 
     print(f"[2/5] 启动临时 Mihomo 内核（{worker_count} 个独立并发通道，API 端口 {api_port}）...")
     proc = subprocess.Popen(
-        [args.mihomo, "-f", temp_cfg_path],
+        [mihomo_bin, "-f", temp_cfg_path],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -1998,7 +2089,7 @@ def main() -> None:
             keep_temp = True
             try:
                 diag = subprocess.run(
-                    [args.mihomo, "-t", "-f", temp_cfg_path],
+                    [mihomo_bin, "-t", "-f", temp_cfg_path],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -2130,6 +2221,10 @@ def main() -> None:
                             n_entry["fail_count"] = 0
                         else:
                             n_entry["fail_count"] = int(n_entry.get("fail_count") or 0) + 1
+                        if res is not None:
+                            n_entry["last_filtered_ok"] = ts_now
+                            n_entry["last_latency_ms"] = int(res["latency_ms"])
+                            n_entry["last_speed_kbps"] = float(res.get("speed_kbps") or 0.0)
                 if res:
                     valid_results.append(res)
                     spd_str = f" {res['speed_kbps']:6.1f}KB/s |" if res.get("speed_kbps") else ""
@@ -2249,6 +2344,42 @@ def main() -> None:
             if fp in detected_country_by_fp:
                 all_country_map[n_name] = detected_country_by_fp[fp]
 
+    current_valid_by_fp: Dict[str, Dict[str, Any]] = {
+        _proxy_fingerprint(item["node"]): item
+        for item in valid_results
+        if isinstance(item.get("node"), dict)
+    }
+
+    def _all_rank_key(n_name: str, fp: Optional[str]) -> tuple:
+        if fp and fp in current_valid_by_fp:
+            it = current_valid_by_fp[fp]
+            return (0, _node_perf_sort_key(it["latency_ms"], float(it.get("speed_kbps") or 0.0), False), 0.0)
+        entry = history["nodes"].get(fp, {}) if (use_history and fp) else {}
+        if isinstance(entry, dict):
+            last_fok = float(entry.get("last_filtered_ok") or 0.0)
+            if last_fok > 0:
+                lat = int(entry.get("last_latency_ms") or args.max_latency)
+                spd = float(entry.get("last_speed_kbps") or 0.0)
+                return (1, _node_perf_sort_key(lat, spd, True), -last_fok)
+            last_ok = float(entry.get("last_ok") or 0.0)
+            fail_cnt = int(entry.get("fail_count") or 0)
+            if last_ok > 0:
+                return (2, (fail_cnt, -last_ok), 0.0)
+            first_seen = float(entry.get("first_seen") or 0.0)
+            return (3, (fail_cnt, -first_seen), 0.0)
+        return (3, (0, 0.0), 0.0)
+
+    all_total_before_cap = len(all_output_proxies)
+    if args.max_nodes > 0 and all_output_proxies:
+        fps_map = all_name_to_fp if use_history else name_to_fp
+        all_output_proxies = [
+            p for p in all_output_proxies
+            if not is_cn_node(p, all_country_map.get(p["name"], ""))
+        ]
+        all_total_before_cap = len(all_output_proxies)
+        all_output_proxies.sort(key=lambda p: _all_rank_key(p["name"], fps_map.get(p["name"])))
+        all_output_proxies = all_output_proxies[:args.max_nodes]
+
     raw_yaml_text = ""
     raw_gist_filename = ""
     raw_v2rayn_b64 = ""
@@ -2259,29 +2390,53 @@ def main() -> None:
             max_latency_ms=args.max_latency,
             client_mixed_port=args.client_port,
             country_map=all_country_map,
+            max_nodes=args.max_nodes,
         )
+        raw_written_count = len(raw_cfg["proxies"])
+        cap_note = f" / 原 {all_total_before_cap} 个" if all_total_before_cap > raw_written_count else ""
         if args.raw_out.strip():
             raw_yaml_text = dump_yaml_no_alias(raw_cfg)
             raw_out_abs = _atomic_write_text(args.raw_out.strip(), raw_yaml_text)
             raw_gist_filename = args.gist_raw_file.strip() or os.path.basename(raw_out_abs) or "mihomo_all.yaml"
-            print(f"已写入过滤前全量 YAML 文件：{raw_out_abs}（共 {len(all_output_proxies)} 个节点）")
+            print(f"已写入过滤前全量 YAML 文件：{raw_out_abs}（保留 {raw_written_count} 个节点{cap_note}）")
 
         if args.raw_v2rayn_out.strip():
             raw_v2rayn_b64 = build_v2rayn_subscription(raw_cfg["proxies"])
             if raw_v2rayn_b64:
                 raw_v2rayn_abs = _atomic_write_text(args.raw_v2rayn_out.strip(), raw_v2rayn_b64)
                 raw_v2rayn_filename = args.gist_raw_v2rayn_file.strip() or os.path.basename(raw_v2rayn_abs) or "v2rayn_all.txt"
-                print(f"已写入过滤前全量 v2rayN Base64 订阅：{raw_v2rayn_abs}（共 {len(all_output_proxies)} 个节点）")
+                print(f"已写入过滤前全量 v2rayN Base64 订阅：{raw_v2rayn_abs}（保留 {raw_written_count} 个节点{cap_note}）")
+
+    current_valid_count = len(valid_results)
+    hist_merged_count = 0
+    if use_history:
+        hist_merged_count = merge_history_valid_results(
+            valid_results=valid_results,
+            history_nodes=history["nodes"],
+            now_ts=time.time(),
+            ttl_sec=ttl_sec,
+            default_latency_ms=args.max_latency,
+        )
 
     if not valid_results:
         raise RuntimeError("没有任何节点通过延迟与国家检测，请调大 --max-latency / --timeout 或检查网络。")
 
-    print(f"[4/5] 生成最终配置（保留 {len(valid_results)}/{len(proxies)} 个可用节点）...")
     final_cfg = build_final_config(
         valid_results=valid_results,
         max_latency_ms=args.max_latency,
         client_mixed_port=args.client_port,
+        max_nodes=args.max_nodes,
     )
+    final_written_count = len(final_cfg["proxies"])
+    cap_filtered_note = f"（按排名截断前 {args.max_nodes} 名）" if len(valid_results) > final_written_count else ""
+    if hist_merged_count > 0:
+        print(
+            f"[4/5] 生成最终配置（本次实测通过 {current_valid_count} 个，"
+            f"合并历史 {args.history_ttl_days:g} 天内曾通过 {hist_merged_count} 个，"
+            f"最终保留 {final_written_count} 个可用节点{cap_filtered_note}）..."
+        )
+    else:
+        print(f"[4/5] 生成最终配置（保留 {final_written_count}/{len(proxies)} 个可用节点{cap_filtered_note}）...")
     yaml_text = dump_yaml_no_alias(final_cfg)
 
     out_abs = _atomic_write_text(args.out, yaml_text)

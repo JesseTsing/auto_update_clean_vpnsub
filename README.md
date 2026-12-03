@@ -8,8 +8,8 @@
 - **畸形节点拦截与隔离**：静态校验 + `mihomo -t` 自动剔除无效节点，避免内核启动失败。
 - **真实延迟 + 下载速度测速**：通过临时 Mihomo 内核为每个并发通道分配独立端口（`listeners` + `PROBE_POOL_*`），并行探测多个目标网址（任一达标即可），并可选进行流式下载测速（`--min-speed`）。
 - **自动剔除中国节点与国家分组**：自动识别出口 IP 与节点名称所属国家/地区（保留 `HK`/`TW`/`MO`，自动剔除 `CN` 节点），生成按国家分类的测速组与手动选择组。
-- **本地历史库与自动淘汰**：通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days`）自动剔除，并提供 `--list-subs`、`--remove-sub`、`--prune-failed-subs`、`--clear-subs` 管理历史订阅。
-- **4 份产物输出与 GitHub Gist 发布**：同时生成过滤后可用节点与过滤前全量节点的 Mihomo YAML / v2rayN Base64 订阅，支持通过 `--gh-proxy`（默认 `https://gh-proxy.com`）推送到 GitHub Gist。
+- **本地历史库与自动淘汰**：通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days`）自动剔除；同时 `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 3 天内曾测试通过的历史可用节点，避免因瞬时网络抖动误删可用服务器（并提供 `--list-subs`、`--remove-sub`、`--prune-failed-subs`、`--clear-subs` 管理历史订阅）。
+- **4 份产物输出与 GitHub Gist 发布**：同时生成过滤后可用节点与过滤前全量节点的 Mihomo YAML / v2rayN Base64 订阅，支持 `--max-nodes` 按速度与延迟综合排名截断（默认各保留前 **1000** 个节点，设为 `0` 不限制，避免客户端节点过多卡顿），支持通过 `--gh-proxy`（默认 `https://gh-proxy.com`）推送到 GitHub Gist。
 
 ## 环境准备
 
