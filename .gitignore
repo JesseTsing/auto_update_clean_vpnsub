@@ -1,0 +1,35 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Mihomo / Clash Meta binaries
+mihomo
+mihomo.exe
+*.exe
+
+# Local subscription history & generated outputs (contain private sub URLs/nodes)
+sub_node_history.json
+sub_node_history.json.tmp.*
+mihomo_all.yaml
+mihomo_filtered.yaml
+v2rayn_all.txt
+v2rayn_filtered.txt
+v2rayn_sub.txt
+*.tmp.*
+
+# Temporary probe configs
+.temp_mihomo_probe_*.yaml
+
+# Local secrets & OS metadata
+.env
+.DS_Store
+Thumbs.db
+
+# Julia version (excluded from Git)
+*.jl
+Project.toml
+Manifest.toml
+julia_jl/
