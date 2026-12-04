@@ -1,19 +1,47 @@
 # auto_update_clean_vpnsub
 
-多订阅 VPN/代理聚合、去重、Mihomo 真实延迟与下载测速筛选、国家自动识别分组及 GitHub Gist 自动发布工具（Python 版）。
+多订阅 VPN/代理聚合、去重、安全基线过滤、Mihomo 真实延迟与 CDN 大文件下载测速筛选、国家自动识别与故障转移分组，以及 GitHub Gist 自动发布工具（Python 版）。
 
 ## 主要特性
 
-- **多格式订阅并发拉取与重试**：支持 Clash YAML 与 Base64 / 明文节点 URI（`vmess`、`vless`、`trojan`、`ss` / SS2022、`hysteria2` / `hy2`、`tuic`、`socks5`、`http` / `https`），内置多线程并发与指数退避重试（`--sub-retries`）。
-- **畸形节点拦截与隔离**：静态校验 + `mihomo -t` 自动剔除无效节点，避免内核启动失败。
-- **真实延迟 + 下载速度测速**：通过临时 Mihomo 内核为每个并发通道分配独立端口（`listeners` + `PROBE_POOL_*`），并行探测多个目标网址（任一达标即可），并可选进行流式下载测速（`--min-speed`）。
-- **自动剔除中国节点与国家分组**：自动识别出口 IP 与节点名称所属国家/地区（保留 `HK`/`TW`/`MO`，自动剔除 `CN` 节点），生成按国家分类的测速组与手动选择组。
-- **本地历史库与自动淘汰**：通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days`）自动剔除；同时 `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 3 天内曾测试通过的历史可用节点，避免因瞬时网络抖动误删可用服务器（并提供 `--list-subs`、`--remove-sub`、`--prune-failed-subs`、`--clear-subs` 管理历史订阅）。
-- **4 份产物输出与 GitHub Gist 发布**：同时生成过滤后可用节点与过滤前全量节点的 Mihomo YAML / v2rayN Base64 订阅，支持 `--max-nodes` 按速度与延迟综合排名截断（默认各保留前 **1000** 个节点，设为 `0` 不限制，避免客户端节点过多卡顿），支持通过 `--gh-proxy`（默认 `https://gh-proxy.com`）推送到 GitHub Gist。
+- **多格式订阅并发拉取与重试**：支持 Clash YAML 与 Base64 / 明文节点 URI（`vmess`、`vless`、`trojan`、`ss` / SS2022、`hysteria2` / `hy2`、`tuic`、`socks5`、`http` / `https`），内置多线程并发与指数退避重试（`--sub-retries`，默认 `3`）。
+- **严格安全基线与畸形节点隔离**：
+  - 自动拦截**明文协议**（未开启 TLS 的 `socks5`/`http`/`vless`、无 TLS 且 `cipher: none/zero` 的 `vmess`）、**弱加密 SS**（仅保留 AEAD 与 SS2022）、**跳过证书校验**（`skip-cert-verify: true`）以及**私网 / 回环 IP**；
+  - 结合 `mihomo -t` 自动隔离并剔除内核无法解析的畸形节点，避免启动失败。
+- **真实延迟 + 大文件 CDN 流式测速**：
+  - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 3 个纯海外 HTTPS 地址（`cloudflare.com/cdn-cgi/trace`、`gstatic.com/generate_204`、`googlevideo.com/generate_204`，任一达标即可）；
+  - 默认主测速源为 `dl.google.com`，并配置 `proof.ovh.net` 与 `cdn.kernel.org` 作为自动回退源；携带 `Range` 头限额读取（最大 `2MB`），自动过滤 `text/html` 错误页（含伪装 `octet-stream` 的 HTML）与过小响应（`< 32KB`）。
+- **国家识别、过滤与速度优先故障转移**：
+  - 自动识别出口 IP 与节点名称所属国家/地区（保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点）；
+  - 生成 **`故障转移(速度优先)`**（`type: fallback`）及按国家划分的 **`{国家}-可用` / `{国家}-全部`**（`type: fallback`）策略组，配合 `gstatic.com/generate_204` 与 `expected-status: "204"` 屏蔽返回劫持页的假低延迟节点，当前节点失效时自动顺延切换下一个最快节点。
+- **本地历史库、3 天保护合并与 Top-N 截断**：
+  - 通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days 3.0`）自动剔除；
+  - `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 **3 天内曾通过筛选**的历史可用节点（本次实测节点优先排序），避免因瞬时网络抖动清空可用列表；
+  - 通过 `--max-nodes`（默认 `1000`，`0` 不限制）按下载速度与延迟综合排名截取前 N 名，避免节点过多导致客户端卡顿。
+- **4 份产物输出与 GitHub Gist 代理发布**：同时输出 `_filtered` 与 `_all` 的 Mihomo YAML 和 v2rayN Base64 订阅，内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）推送到 GitHub Gist。
+
+## 多平台支持
+
+### 1. 脚本运行平台（生成端）
+
+| 运行平台 | 最低要求 | Mihomo 内核二进制 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | Python 3.9+ | `mihomo.exe` | 支持自动探测脚本同目录 `mihomo.exe`，支持 `Ctrl+C` 快速清理进程 |
+| **Linux** (x86_64 / ARM64) | Python 3.9+ | `mihomo` (`chmod +x mihomo`) | 适合部署在 VPS / 软路由 / GitHub Actions 定时任务中自动更新 |
+| **macOS** (Apple Silicon / Intel) | Python 3.9+ | `mihomo` (`chmod +x mihomo`) | 同目录下放置对应架构 `mihomo` 即可自动识别 |
+
+> **提示**：当 `--mihomo` 保持默认值且不在系统 `PATH` 中时，脚本会自动在脚本所在目录与当前工作目录查找 `mihomo.exe` / `mihomo`。
+
+### 2. 客户端平台兼容性（订阅端）
+
+| 客户端类型 | 代表客户端 | 推荐订阅文件 | 分组与自动切换支持 |
+| :--- | :--- | :--- | :--- |
+| **Mihomo 原生内核**（Windows / macOS / Linux / Android / iOS） | **Clash Verge Rev**、**Clash Party**、**FlClash**、**Clash Meta for Android**、**Stash** | `mihomo_filtered.yaml` | **完整支持**：原样显示 `可用组`、`故障转移(速度优先)`、国家 `fallback` 分组及 `expected-status: 204` 防假通校验 |
+| **v2rayN / sing-box 内核**（Windows / Android / iOS / macOS） | **v2rayN**、**v2rayNG**、**Karing**、**Hiddify**、**Shadowrocket** | `v2rayn_filtered.txt`（或 `mihomo_filtered.yaml`） | 提取节点列表使用；节点名已按速度+延迟排序并自带 `[HK-香港] 120ms \| 800KB/s \| ...` 前缀，便于客户端按地区搜索或使用内置 Auto 测速 |
 
 ## 环境准备
 
-1. 准备 `mihomo`（Windows 下为 `mihomo.exe`）内核可执行文件，放在项目根目录或通过 `--mihomo` 指定路径。
+1. 下载对应系统架构的 [Mihomo](https://github.com/MetaCubeX/mihomo/releases) 内核，放到项目根目录（或通过 `--mihomo` 指定路径）。
 2. 安装 Python 依赖（推荐 Python 3.9+）：
 
 ```bash
@@ -24,26 +52,45 @@ pip install -r requirements.txt
 
 ### 1. 拉取订阅、测速并生成本地配置
 
-```bash
-python update_multi_sub_config.py --sub https://example.com/sub1 --sub https://example.com/sub2 --mihomo ./mihomo.exe
+Windows（PowerShell）：
+
+```powershell
+python .\update_multi_sub_config.py --sub https://example.com/sub1 --sub https://example.com/sub2
 ```
 
-常用测速参数示例（放宽延迟与速度门槛并输出详细测速日志）：
+Linux / macOS：
 
 ```bash
-python update_multi_sub_config.py --mihomo ./mihomo.exe --workers 16 --max-latency 4000 --timeout 6 --min-speed 200 -v
+python3 update_multi_sub_config.py --sub https://example.com/sub1 --sub https://example.com/sub2 --mihomo ./mihomo
+```
+
+常用测速参数示例（提高并发、放宽延迟并输出逐网址明细）：
+
+```bash
+python update_multi_sub_config.py --workers 20 --max-latency 4000 --timeout 4 --min-speed 200 -v
 ```
 
 ### 2. 发布到 GitHub Gist
 
-通过环境变量提供凭据（如需直连 `api.github.com` 可传 `--gh-proxy ""`）：
+通过环境变量提供凭据（默认通过 `https://gh-proxy.com` 推送；如需直连 `api.github.com` 可传 `--gh-proxy ""`）：
+
+**Windows (PowerShell)：**
 
 ```powershell
 $env:GITHUB_TOKEN = "your_github_token"
 $env:GIST_ID = "your_gist_id"   # 留空则自动新建 Secret Gist
 
 # 仅推送本地已生成的 4 个配置文件
-python update_multi_sub_config.py --push-local
+python .\update_multi_sub_config.py --push-local
+```
+
+**Linux / macOS (Bash/Zsh)：**
+
+```bash
+export GITHUB_TOKEN="your_github_token"
+export GIST_ID="your_gist_id"   # 留空则自动新建 Secret Gist
+
+python3 update_multi_sub_config.py --push-local
 ```
 
 ### 3. 管理本地历史订阅
@@ -60,11 +107,26 @@ python update_multi_sub_config.py --remove-sub "关键字或序号"
 python update_multi_sub_config.py --help
 ```
 
-## 默认输出文件
+## 默认关键参数与输出文件
+
+### 默认关键参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--workers` | `16` | 并发检测通道数（每通道独立本地端口） |
+| `--max-latency` | `2500` | 单次请求最大允许延迟（ms） |
+| `--timeout` | `3.0` | 单次网址探测超时（秒） |
+| `--min-speed` | `200.0` | 最低下载速度门槛（KB/s，设为 `0` 跳过下载测速） |
+| `--speed-timeout` | `8.0` | 下载测速总超时（秒，单节点上限读取 2MB） |
+| `--history-ttl-days` | `3.0` | 历史节点/订阅连续不可连接保留天数（`<= 0` 不淘汰） |
+| `--max-nodes` | `1000` | `filtered` 与 `all` 各自保留的排名靠前节点上限 |
+| `--gh-proxy` | `https://gh-proxy.com` | Gist 推送代理前缀（`""` 为直连） |
+
+### 默认输出文件
 
 | 文件名 | 说明 |
 | :--- | :--- |
-| `mihomo_filtered.yaml` | 过滤后可用节点 Mihomo 配置 |
-| `v2rayn_filtered.txt` | 过滤后可用节点 v2rayN Base64 订阅 |
-| `mihomo_all.yaml` | 过滤前历史全量节点 Mihomo 配置 |
-| `v2rayn_all.txt` | 过滤前历史全量节点 v2rayN Base64 订阅 |
+| `mihomo_filtered.yaml` | 过滤后安全可用节点 Mihomo 配置（含 `fallback` 国家分组与 3 天历史保护） |
+| `v2rayn_filtered.txt` | 过滤后安全可用节点 v2rayN Base64 订阅 |
+| `mihomo_all.yaml` | 过滤前历史全量安全节点 Mihomo 配置（按可用度与速度排名截取前 N 名） |
+| `v2rayn_all.txt` | 过滤前历史全量安全节点 v2rayN Base64 订阅 |
