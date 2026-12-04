@@ -1333,9 +1333,10 @@ def build_final_config(
     return {
         "mixed-port": client_mixed_port,
         "allow-lan": True,
+        "bind-address": "*",
         "mode": "rule",
         "log-level": "warning",
-        "external-controller": "127.0.0.1:9090",
+        "external-controller": ":9090",
         "dns": {
             "enable": True,
             "ipv6": False,
@@ -1450,9 +1451,10 @@ def build_unfiltered_config(
     return {
         "mixed-port": client_mixed_port,
         "allow-lan": True,
+        "bind-address": "*",
         "mode": "rule",
         "log-level": "warning",
-        "external-controller": "127.0.0.1:9090",
+        "external-controller": ":9090",
         "dns": {
             "enable": True,
             "ipv6": False,
