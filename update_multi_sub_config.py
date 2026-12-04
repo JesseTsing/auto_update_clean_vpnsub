@@ -1,5 +1,6 @@
 import argparse
 import base64
+import ipaddress
 import json
 import os
 import queue
@@ -35,7 +36,15 @@ DEFAULT_PROBE_URLS: List[str] = [
     "https://www.googlevideo.com/generate_204",
 ]
 
-DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+DEFAULT_SPEED_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+
+DEFAULT_SPEED_FALLBACK_URLS: List[str] = [
+    "https://proof.ovh.net/files/10Mb.dat",
+    "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz",
+]
+
+SPEED_TEST_MAX_BYTES = 2 * 1024 * 1024
+SPEED_TEST_MIN_BYTES = 32 * 1024
 
 
 def _resolve_mihomo_path(mihomo_arg: str) -> str:
@@ -162,6 +171,11 @@ def is_cn_node(node: Dict[str, Any], country_code: str = "") -> bool:
     if cc == "CN":
         return True
     return infer_country_code_from_name(str(node.get("name") or "")) == "CN"
+
+
+def is_unknown_country_code(country_code: str) -> bool:
+    code = (country_code or "").strip().upper()
+    return not code or code in ("UN", "XX") or code not in COUNTRY_CN_NAMES
 
 
 def find_free_ports(count: int = 2) -> List[int]:
@@ -455,9 +469,6 @@ def parse_uri_proxy(uri: str) -> Optional[Dict[str, Any]]:
 SUPPORTED_SS_CIPHERS = {
     "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
     "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
-    "aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
-    "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
-    "rc4-md5", "chacha20-ietf", "xchacha20", "none", "dummy",
     "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
 }
 _SS2022_KEY_LEN = {
@@ -467,8 +478,29 @@ _SS2022_KEY_LEN = {
 }
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(val, (int, float)):
+        return val != 0
+    return False
+
+
+def _is_private_or_local_host(server: str) -> bool:
+    host = server.strip().lower().strip("[]")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_reserved or ip.is_multicast
+    except ValueError:
+        return False
+
+
 def is_valid_proxy_node(node: Dict[str, Any]) -> bool:
-    """静态校验节点基础字段与加密参数，提前剔除会导致 Mihomo 启动失败的畸形节点。"""
+    """静态校验节点基础字段、加密算法与安全基线，剔除畸形或高风险明文/弱加密/跳过证书校验节点。"""
     if not isinstance(node, dict):
         return False
 
@@ -476,6 +508,8 @@ def is_valid_proxy_node(node: Dict[str, Any]) -> bool:
     if not isinstance(server, str) or not server.strip():
         return False
     if any(ord(c) < 32 or c.isspace() for c in server):
+        return False
+    if _is_private_or_local_host(server):
         return False
 
     try:
@@ -485,11 +519,18 @@ def is_valid_proxy_node(node: Dict[str, Any]) -> bool:
     if not (1 <= port <= 65535):
         return False
 
+    if _is_truthy_flag(node.get("skip-cert-verify")):
+        return False
+
     ptype = str(node.get("type") or "").strip().lower()
     if not ptype:
         return False
 
-    if ptype == "ss":
+    if ptype in ("socks5", "socks", "http"):
+        if not _is_truthy_flag(node.get("tls")):
+            return False
+
+    elif ptype == "ss":
         cipher = str(node.get("cipher") or "").strip().lower()
         if cipher not in SUPPORTED_SS_CIPHERS:
             return False
@@ -512,9 +553,18 @@ def is_valid_proxy_node(node: Dict[str, Any]) -> bool:
         uuid = node.get("uuid")
         if not isinstance(uuid, str) or not uuid.strip() or any(ord(c) < 32 for c in uuid):
             return False
-        if ptype == "vless" and isinstance(node.get("reality-opts"), dict):
-            sid = str(node["reality-opts"].get("short-id") or "")
-            if sid and (len(sid) > 16 or len(sid) % 2 != 0 or not all(c in "0123456789abcdefABCDEF" for c in sid)):
+        if ptype == "vless":
+            ropts = node.get("reality-opts")
+            has_reality = isinstance(ropts, dict) and bool(ropts)
+            if not _is_truthy_flag(node.get("tls")) and not has_reality:
+                return False
+            if isinstance(ropts, dict):
+                sid = str(ropts.get("short-id") or "")
+                if sid and (len(sid) > 16 or len(sid) % 2 != 0 or not all(c in "0123456789abcdefABCDEF" for c in sid)):
+                    return False
+        elif ptype == "vmess":
+            vm_cipher = str(node.get("cipher") or "auto").strip().lower()
+            if not _is_truthy_flag(node.get("tls")) and vm_cipher in ("none", "zero"):
                 return False
 
     elif ptype in ("trojan", "hysteria2", "hy2"):
@@ -861,30 +911,67 @@ def wait_for_controller(
     return False
 
 
+def _is_html_payload(chunk: bytes) -> bool:
+    head = chunk[:256].lstrip().lower()
+    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+
+
 def _measure_download_speed_kbps(
     session: requests.Session,
     speed_url: str,
     timeout_sec: float,
     stop_event: Optional[threading.Event] = None,
+    fallback_urls: Optional[List[str]] = None,
 ) -> Optional[float]:
-    try:
-        with session.get(speed_url, stream=True, timeout=timeout_sec) as r:
-            r.raise_for_status()
-            total_bytes = 0
-            dl_start = time.perf_counter()
-            for chunk in r.iter_content(chunk_size=65536):
-                if stop_event and stop_event.is_set():
-                    return None
-                if chunk:
-                    total_bytes += len(chunk)
-                if time.perf_counter() - dl_start >= timeout_sec:
-                    break
-            elapsed = max(time.perf_counter() - dl_start, 1e-3)
-            if total_bytes <= 0:
-                return None
-            return (total_bytes / 1024.0) / elapsed
-    except Exception:
+    fb_list = DEFAULT_SPEED_FALLBACK_URLS if fallback_urls is None else fallback_urls
+    candidates: List[str] = []
+    for u in [speed_url] + list(fb_list):
+        u_str = (u or "").strip()
+        if u_str and u_str not in candidates:
+            candidates.append(u_str)
+    if not candidates:
         return None
+
+    deadline = time.perf_counter() + max(timeout_sec, 1.0)
+    range_headers = {"Range": f"bytes=0-{SPEED_TEST_MAX_BYTES - 1}"}
+
+    for url in candidates:
+        if stop_event and stop_event.is_set():
+            return None
+        remaining = deadline - time.perf_counter()
+        if remaining < 1.0:
+            break
+        try:
+            req_timeout = (min(remaining, 4.0), remaining)
+            with session.get(url, stream=True, headers=range_headers, timeout=req_timeout) as r:
+                if r.status_code >= 400:
+                    continue
+                ct = (r.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct or "application/xhtml" in ct:
+                    continue
+                total_bytes = 0
+                is_first = True
+                rejected = False
+                dl_start = time.perf_counter()
+                for chunk in r.iter_content(chunk_size=65536):
+                    if stop_event and stop_event.is_set():
+                        return None
+                    if chunk:
+                        if is_first:
+                            is_first = False
+                            if _is_html_payload(chunk):
+                                rejected = True
+                                break
+                        total_bytes += len(chunk)
+                    if total_bytes >= SPEED_TEST_MAX_BYTES or time.perf_counter() >= deadline:
+                        break
+                if rejected or total_bytes < SPEED_TEST_MIN_BYTES:
+                    continue
+                elapsed = max(time.perf_counter() - dl_start, 1e-3)
+                return (total_bytes / 1024.0) / elapsed
+        except Exception:
+            continue
+    return None
 
 
 def _classify_request_error(exc: Exception) -> str:
@@ -1154,6 +1241,7 @@ def build_final_config(
     filtered_items = [
         item for item in valid_results
         if str(item.get("country_code") or "").strip().upper() != "CN"
+        and not is_unknown_country_code(str(item.get("country_code") or ""))
     ]
     filtered_items.sort(
         key=lambda x: _node_perf_sort_key(
@@ -1283,7 +1371,7 @@ def build_unfiltered_config(
         cc = (cmap.get(orig_name) or "").strip().upper()
         if not cc or cc in ("UN", "XX"):
             cc = infer_country_code_from_name(orig_name)
-        if cc == "CN":
+        if cc == "CN" or is_unknown_country_code(cc):
             continue
         if max_nodes > 0 and len(all_proxies) >= max_nodes:
             break
@@ -1741,7 +1829,7 @@ def merge_history_valid_results(
         cc = str(entry.get("country_code") or "").strip().upper()
         if not cc or cc in ("UN", "XX"):
             cc = infer_country_code_from_name(raw_name)
-        if is_cn_node(node, cc):
+        if is_cn_node(node, cc) or is_unknown_country_code(cc):
             continue
         valid_results.append(
             {
@@ -1809,7 +1897,7 @@ def main() -> None:
     grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
     grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；并行检测，任一网址延迟达标即选入；默认测 Cloudflare/Gstatic/GoogleVideo）")
     grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
-    grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速文件 URL（默认：{DEFAULT_SPEED_URL}）")
+    grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速主 URL，失败或异常响应时自动回退到 proof.ovh.net / cdn.kernel.org（默认：{DEFAULT_SPEED_URL}）")
     grp_probe.add_argument("--speed-timeout", type=float, default=8.0, help="单节点下载测速总超时时间，单位秒（默认：8.0）")
 
     grp_hist = parser.add_argument_group("4. 本地历史库与手动清理订阅")
@@ -2147,6 +2235,7 @@ def main() -> None:
             "speed_too_slow": 0,
             "speed_too_slow_kbps": [],
             "cn_excluded": 0,
+            "unknown_country_excluded": 0,
         }
         stats_lock = threading.Lock()
 
@@ -2235,6 +2324,18 @@ def main() -> None:
                         probe_stats["cn_excluded"] += 1
                         res = None
                         detail["reason"] = "中国节点已剔除"
+                elif res is not None:
+                    final_cc = str(res.get("country_code") or "").strip().upper()
+                    if is_unknown_country_code(final_cc):
+                        final_cc = infer_country_code_from_name(str(res.get("raw_name") or node_name))
+                    if is_unknown_country_code(final_cc):
+                        probe_stats["unknown_country_excluded"] += 1
+                        res = None
+                        detail["reason"] = "无法识别国家已剔除"
+                    else:
+                        res["country_code"] = final_cc
+                        if fp:
+                            detected_country_by_fp[fp] = final_cc
                 elif fp and detected_cc:
                     detected_country_by_fp[fp] = detected_cc
                 if use_history and not stop_event.is_set():
@@ -2291,7 +2392,7 @@ def main() -> None:
             reason_str = ", ".join(f"{k}:{v}" for k, v in st["reasons"].items())
             reason_part = f" ({reason_str})" if reason_str else ""
             print(f"  - {u} -> 成功 {st['ok']} | 失败 {st['fail']}{reason_part}")
-        if probe_stats["latency_exceeded"] or probe_stats["speed_failed"] or probe_stats["speed_too_slow"] or probe_stats["api_switch_failed"] or probe_stats["cn_excluded"]:
+        if probe_stats["latency_exceeded"] or probe_stats["speed_failed"] or probe_stats["speed_too_slow"] or probe_stats["api_switch_failed"] or probe_stats["cn_excluded"] or probe_stats["unknown_country_excluded"]:
             lat_list = probe_stats.get("latency_exceeded_ms", [])
             lat_range = (
                 f"（上限 {args.max_latency}ms，实测 {min(lat_list)}~{max(lat_list)}ms）"
@@ -2309,7 +2410,8 @@ def main() -> None:
                 f"下载测速失败 {probe_stats['speed_failed']} | "
                 f"下载速度低于阈值 {probe_stats['speed_too_slow']}{spd_range} | "
                 f"内核切换失败 {probe_stats['api_switch_failed']} | "
-                f"中国节点剔除 {probe_stats['cn_excluded']}"
+                f"中国节点剔除 {probe_stats['cn_excluded']} | "
+                f"国家未知剔除 {probe_stats['unknown_country_excluded']}"
             )
     except KeyboardInterrupt:
         interrupted = True
@@ -2397,14 +2499,19 @@ def main() -> None:
             return (3, (fail_cnt, -first_seen), 0.0)
         return (3, (0, 0.0), 0.0)
 
+    def _resolved_all_cc(p: Dict[str, Any]) -> str:
+        cc = (all_country_map.get(p["name"]) or "").strip().upper()
+        if not cc or cc in ("UN", "XX"):
+            cc = infer_country_code_from_name(p["name"])
+        return cc
+
+    all_output_proxies = [
+        p for p in all_output_proxies
+        if (cc := _resolved_all_cc(p)) != "CN" and not is_unknown_country_code(cc)
+    ]
     all_total_before_cap = len(all_output_proxies)
     if args.max_nodes > 0 and all_output_proxies:
         fps_map = all_name_to_fp if use_history else name_to_fp
-        all_output_proxies = [
-            p for p in all_output_proxies
-            if not is_cn_node(p, all_country_map.get(p["name"], ""))
-        ]
-        all_total_before_cap = len(all_output_proxies)
         all_output_proxies.sort(key=lambda p: _all_rank_key(p["name"], fps_map.get(p["name"])))
         all_output_proxies = all_output_proxies[:args.max_nodes]
 
