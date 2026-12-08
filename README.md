@@ -11,14 +11,15 @@
 - **真实延迟 + 大文件 CDN 流式测速**：
   - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 3 个纯海外 HTTPS 地址（`cloudflare.com/cdn-cgi/trace`、`gstatic.com/generate_204`、`googlevideo.com/generate_204`，任一达标即可）；
   - 默认主测速源为 `dl.google.com`，并配置 `proof.ovh.net` 与 `cdn.kernel.org` 作为自动回退源；携带 `Range` 头限额读取（最大 `2MB`），自动过滤 `text/html` 错误页（含伪装 `octet-stream` 的 HTML）与过小响应（`< 32KB`）。
-- **国家识别、过滤与速度优先故障转移**：
-  - 自动识别出口 IP 与节点名称所属国家/地区（保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点）；
-  - 生成 **`故障转移(速度优先)`**（`type: fallback`）及按国家划分的 **`{国家}-可用` / `{国家}-全部`**（`type: fallback`）策略组，配合 `gstatic.com/generate_204` 与 `expected-status: "204"` 屏蔽返回劫持页的假低延迟节点，当前节点失效时自动顺延切换下一个最快节点。
+- **多源 GeoIP 国家一致性校验、过滤与速度优先故障转移**：
+  - 并发查询多个 GeoIP 检测源（默认 `cloudflare.com/cdn-cgi/trace`、`api.country.is`、`get.geojs.io/v1/ip/country.json`，可通过 `--geoip-url` 自定义），要求至少 `--geoip-min-agree`（默认 `2`）个源一致；**不同源检测结果不一致的节点直接剔除**，同时保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点；
+  - 生成 **`故障转移(速度优先)`**（`type: fallback`）及按国家划分的 **`{国家}-可用` / `{国家}-全部`**（`type: fallback`）策略组，配合 `gstatic.com/generate_204` 与 `expected-status: "204"` 屏蔽返回劫持页的假低延迟节点，当前节点失效时自动顺延切换下一个最快节点；
+  - 输出配置默认开启 IPv4/IPv6 双栈全网卡监听（`bind-address: "*"`、`external-controller: ":9090"`）。
 - **本地历史库、3 天保护合并与 Top-N 截断**：
   - 通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days 3.0`）自动剔除；
   - `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 **3 天内曾通过筛选**的历史可用节点（本次实测节点优先排序），避免因瞬时网络抖动清空可用列表；
   - 通过 `--max-nodes`（默认 `1000`，`0` 不限制）按下载速度与延迟综合排名截取前 N 名，避免节点过多导致客户端卡顿。
-- **4 份产物输出与 GitHub Gist 代理发布**：同时输出 `_filtered` 与 `_all` 的 Mihomo YAML 和 v2rayN Base64 订阅，内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）推送到 GitHub Gist。
+- **主配置 + 按国家拆分配置输出与 GitHub Gist 发布**：同时输出 `_filtered` 与 `_all` 的 4 份主订阅文件，并默认在 `countries/` 目录下为每个国家生成独立配置 `mihomo_filtered_<CC>.yaml`（`--country-out-dir`）；内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）将主配置与分国配置一并推送到 GitHub Gist（可加 `--no-gist-countries` 关闭分国上传）。
 
 ## 多平台支持
 
@@ -118,9 +119,12 @@ python update_multi_sub_config.py --help
 | `--timeout` | `3.0` | 单次网址探测超时（秒） |
 | `--min-speed` | `200.0` | 最低下载速度门槛（KB/s，设为 `0` 跳过下载测速） |
 | `--speed-timeout` | `8.0` | 下载测速总超时（秒，单节点上限读取 2MB） |
+| `--geoip-min-agree` | `2` | 多源 GeoIP 国家检测至少需要一致的源数量（不一致直接剔除） |
 | `--history-ttl-days` | `3.0` | 历史节点/订阅连续不可连接保留天数（`<= 0` 不淘汰） |
 | `--max-nodes` | `1000` | `filtered` 与 `all` 各自保留的排名靠前节点上限 |
+| `--country-out-dir` | `countries` | 按国家拆分输出 `mihomo_filtered_<CC>.yaml` 的目录（`""` 禁用） |
 | `--gh-proxy` | `https://gh-proxy.com` | Gist 推送代理前缀（`""` 为直连） |
+| `--no-gist-countries` | `false` | 推送 Gist 时跳过分国配置文件 |
 
 ### 默认输出文件
 
@@ -130,3 +134,4 @@ python update_multi_sub_config.py --help
 | `v2rayn_filtered.txt` | 过滤后安全可用节点 v2rayN Base64 订阅 |
 | `mihomo_all.yaml` | 过滤前历史全量安全节点 Mihomo 配置（按可用度与速度排名截取前 N 名） |
 | `v2rayn_all.txt` | 过滤前历史全量安全节点 v2rayN Base64 订阅 |
+| `countries/mihomo_filtered_<CC>.yaml` | 按国家拆分的独立 Mihomo 配置文件（随主流程及 `--push-local` 一并上传 Gist） |
