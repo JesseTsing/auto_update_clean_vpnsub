@@ -18,6 +18,7 @@ mihomo_filtered.yaml
 v2rayn_all.txt
 v2rayn_filtered.txt
 v2rayn_sub.txt
+countries/
 *.tmp.*
 
 # Temporary probe configs

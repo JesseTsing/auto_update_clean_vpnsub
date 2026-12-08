@@ -46,6 +46,12 @@ DEFAULT_SPEED_FALLBACK_URLS: List[str] = [
 SPEED_TEST_MAX_BYTES = 2 * 1024 * 1024
 SPEED_TEST_MIN_BYTES = 32 * 1024
 
+DEFAULT_GEOIP_URLS: List[str] = [
+    "https://www.cloudflare.com/cdn-cgi/trace",
+    "https://api.country.is/",
+    "https://get.geojs.io/v1/ip/country.json",
+]
+
 
 def _resolve_mihomo_path(mihomo_arg: str) -> str:
     raw = (mihomo_arg or "").strip() or "mihomo"
@@ -1028,6 +1034,94 @@ def _inc_stat(
         stats[key] = stats.get(key, 0) + 1
 
 
+def _parse_geoip_response(url: str, text: str) -> tuple:
+    body = (text or "").strip()
+    if not body:
+        return "", ""
+    cc = ""
+    ip = ""
+    if "cdn-cgi/trace" in url:
+        for line in body.splitlines():
+            if line.startswith("loc="):
+                cc = line.split("=", 1)[1].strip().upper()
+            elif line.startswith("ip="):
+                ip = line.split("=", 1)[1].strip()
+    elif body.startswith("{"):
+        try:
+            data = json.loads(body)
+            if isinstance(data, dict):
+                raw_cc = data.get("country") or data.get("country_code") or data.get("countryCode") or ""
+                cc = str(raw_cc).strip().upper()
+                raw_ip = data.get("ip") or data.get("query") or ""
+                ip = str(raw_ip).strip()
+        except Exception:
+            pass
+    elif len(body) == 2 and body.isalpha() and body.isascii():
+        cc = body.upper()
+    if cc == "UK":
+        cc = "GB"
+    return cc, ip
+
+
+def _verify_country_multi_source(
+    proxies: Dict[str, str],
+    timeout_sec: float,
+    geoip_urls: List[str],
+    min_agree: int = 2,
+    cached_cf_cc: str = "",
+    cached_cf_ip: str = "",
+    stop_event: Optional[threading.Event] = None,
+) -> tuple:
+    urls = [u.strip() for u in geoip_urls if u.strip()] or list(DEFAULT_GEOIP_URLS)
+    req_timeout = max(min(timeout_sec, 6.0), 2.5)
+    source_results: Dict[str, str] = {}
+    ip_addr = cached_cf_ip
+
+    urls_to_fetch: List[str] = []
+    for u in urls:
+        label = urllib.parse.urlparse(u).netloc or u
+        if "cdn-cgi/trace" in u and cached_cf_cc and not is_unknown_country_code(cached_cf_cc):
+            source_results[u] = cached_cf_cc
+        else:
+            urls_to_fetch.append(u)
+
+    def _fetch_geo(u: str):
+        if stop_event and stop_event.is_set():
+            return u, "", ""
+        try:
+            with requests.Session() as sess:
+                sess.trust_env = False
+                sess.proxies.update(proxies)
+                r = sess.get(u, timeout=req_timeout)
+                r.raise_for_status()
+                cc, ip = _parse_geoip_response(u, r.text)
+                return u, cc, ip
+        except Exception:
+            return u, "", ""
+
+    if len(urls_to_fetch) == 1:
+        outcomes = [_fetch_geo(urls_to_fetch[0])]
+    elif urls_to_fetch:
+        with ThreadPoolExecutor(max_workers=len(urls_to_fetch)) as geo_exec:
+            outcomes = list(geo_exec.map(_fetch_geo, urls_to_fetch))
+    else:
+        outcomes = []
+
+    for u, cc, ip in outcomes:
+        if ip and not ip_addr:
+            ip_addr = ip
+        if cc and not is_unknown_country_code(cc):
+            source_results[u] = cc
+
+    valid_codes = list(source_results.values())
+    if len(set(valid_codes)) > 1:
+        return "", ip_addr, "mismatch", source_results
+    req_agree = max(1, min(min_agree, len(urls)))
+    if len(valid_codes) < req_agree:
+        return "", ip_addr, "insufficient", source_results
+    return valid_codes[0], ip_addr, "ok", source_results
+
+
 def probe_single_node(
     node: Dict[str, Any],
     group_name: str,
@@ -1045,6 +1139,8 @@ def probe_single_node(
     stop_event: Optional[threading.Event] = None,
     detail_out: Optional[Dict[str, Any]] = None,
     api_session: Optional[requests.Session] = None,
+    geoip_urls: Optional[List[str]] = None,
+    geoip_min_agree: int = 2,
 ) -> Optional[Dict[str, Any]]:
     if detail_out is not None:
         detail_out["url_results"] = []
@@ -1210,8 +1306,34 @@ def probe_single_node(
             return None
         speed_kbps = round(measured, 1)
 
-    if not country_code or len(country_code) != 2:
-        country_code = "UN"
+    geo_list = geoip_urls if geoip_urls is not None else DEFAULT_GEOIP_URLS
+    verified_cc, verified_ip, geo_status, geo_sources = _verify_country_multi_source(
+        proxies=proxies,
+        timeout_sec=timeout_sec,
+        geoip_urls=geo_list,
+        min_agree=geoip_min_agree,
+        cached_cf_cc=country_code,
+        cached_cf_ip=ip_addr,
+        stop_event=stop_event,
+    )
+    if stop_event and stop_event.is_set():
+        return None
+    if geo_status == "mismatch":
+        _inc_stat(stats, stats_lock, "country_mismatch")
+        if detail_out is not None:
+            detail_str = ", ".join(f"{h}={c}" for h, c in geo_sources.items())
+            detail_out["reason"] = f"多源国家检测不一致 ({detail_str})"
+        return None
+    if geo_status == "insufficient":
+        if detail_out is not None:
+            detail_out["reason"] = f"多源国家检测有效源不足 ({len(geo_sources)}/{max(1, min(geoip_min_agree, len(geo_list)))})"
+        return None
+
+    country_code = verified_cc
+    if verified_ip:
+        ip_addr = verified_ip
+    if detail_out is not None:
+        detail_out["country_code"] = country_code
 
     return {
         "raw_name": raw_name,
@@ -1351,6 +1473,125 @@ def build_final_config(
             "MATCH,可用组",
         ],
     }
+
+
+def _extract_country_code_from_labeled_proxy(p: Dict[str, Any]) -> str:
+    name = str(p.get("name") or "")
+    m = re.match(r"^\[([A-Za-z]{2})-", name)
+    if m:
+        return m.group(1).upper()
+    return infer_country_code_from_name(name)
+
+
+def build_country_configs(
+    final_cfg: Dict[str, Any],
+    max_latency_ms: int,
+    client_mixed_port: int,
+) -> Dict[str, Dict[str, Any]]:
+    by_cc: Dict[str, List[Dict[str, Any]]] = {}
+    for p in final_cfg.get("proxies", []):
+        if not isinstance(p, dict):
+            continue
+        cc = _extract_country_code_from_labeled_proxy(p)
+        if cc == "CN" or is_unknown_country_code(cc):
+            continue
+        by_cc.setdefault(cc, []).append(dict(p))
+
+    health_url = "https://www.gstatic.com/generate_204"
+    result: Dict[str, Dict[str, Any]] = {}
+    for cc in sorted(by_cc.keys()):
+        c_proxies = by_cc[cc]
+        c_names = [p["name"] for p in c_proxies]
+        result[cc] = {
+            "mixed-port": client_mixed_port,
+            "allow-lan": True,
+            "bind-address": "*",
+            "mode": "rule",
+            "log-level": "warning",
+            "external-controller": ":9090",
+            "dns": dict(final_cfg.get("dns") or {}),
+            "proxies": c_proxies,
+            "proxy-groups": [
+                {
+                    "name": "可用组",
+                    "type": "select",
+                    "proxies": ["故障转移(速度优先)", "自动选最低延迟", "手动选节点"],
+                },
+                {
+                    "name": "故障转移(速度优先)",
+                    "type": "fallback",
+                    "proxies": c_names,
+                    "url": health_url,
+                    "expected-status": "204",
+                    "interval": 120,
+                    "timeout": max_latency_ms,
+                    "lazy": True,
+                },
+                {
+                    "name": "自动选最低延迟",
+                    "type": "url-test",
+                    "proxies": c_names,
+                    "url": health_url,
+                    "expected-status": "204",
+                    "interval": 120,
+                    "tolerance": 50,
+                    "timeout": max_latency_ms,
+                    "lazy": True,
+                },
+                {
+                    "name": "手动选节点",
+                    "type": "select",
+                    "proxies": c_names,
+                },
+            ],
+            "rules": [
+                "GEOIP,CN,DIRECT",
+                "MATCH,可用组",
+            ],
+        }
+    return result
+
+
+def write_country_configs(
+    country_out_dir: str,
+    country_cfgs: Dict[str, Dict[str, Any]],
+) -> List[tuple]:
+    dir_abs = os.path.abspath(country_out_dir)
+    os.makedirs(dir_abs, exist_ok=True)
+    for fn in os.listdir(dir_abs):
+        if fn.startswith("mihomo_filtered_") and fn.endswith(".yaml"):
+            try:
+                os.remove(os.path.join(dir_abs, fn))
+            except OSError:
+                pass
+    written: List[tuple] = []
+    for cc, cfg in country_cfgs.items():
+        fname = f"mihomo_filtered_{cc}.yaml"
+        fpath = os.path.join(dir_abs, fname)
+        yaml_str = dump_yaml_no_alias(cfg)
+        _atomic_write_text(fpath, yaml_str)
+        written.append((cc, fname, fpath, yaml_str))
+    return written
+
+
+def _collect_country_files_from_dir(country_out_dir: str) -> Dict[str, tuple]:
+    collected: Dict[str, tuple] = {}
+    if not country_out_dir or not os.path.isdir(country_out_dir):
+        return collected
+    for fn in sorted(os.listdir(country_out_dir)):
+        m = re.match(r"^mihomo_filtered_([A-Za-z]{2})\.yaml$", fn)
+        if not m:
+            continue
+        cc = m.group(1).upper()
+        fpath = os.path.join(country_out_dir, fn)
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                content = f.read()
+            if content.strip():
+                collected[fn] = (cc, content)
+        except Exception:
+            pass
+    return collected
 
 
 def build_unfiltered_config(
@@ -1891,6 +2132,7 @@ def main() -> None:
     grp_out.add_argument("--v2rayn-out", default="v2rayn_filtered.txt", help="输出过滤后可用节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_filtered.txt）")
     grp_out.add_argument("--raw-out", default="mihomo_all.yaml", help="输出过滤前历史全量节点 YAML 路径；设为空字符串 \"\" 可禁用（默认：mihomo_all.yaml）")
     grp_out.add_argument("--raw-v2rayn-out", default="v2rayn_all.txt", help="输出过滤前历史全量节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_all.txt）")
+    grp_out.add_argument("--country-out-dir", default="countries", help="按国家拆分输出 mihomo_filtered_<CC>.yaml 的目录；设为空字符串 \"\" 可禁用（默认：countries）")
     grp_out.add_argument("--max-nodes", type=int, default=1000, help="filtered 与 all 输出文件各自最多保留的节点数（按速度与延迟排名截取前 N 名，设 <= 0 不限制；默认：1000）")
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
@@ -1898,6 +2140,8 @@ def main() -> None:
     grp_probe.add_argument("--max-latency", type=int, default=2500, help="单次请求最大允许真实延迟，单位 ms（默认：2500）")
     grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
     grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；并行检测，任一网址延迟达标即选入；默认测 Cloudflare/Gstatic/GoogleVideo）")
+    grp_probe.add_argument("--geoip-url", action="append", default=[], help="多源国家 IP 检测接口（可多次传入，默认 Cloudflare + api.country.is + geojs.io）")
+    grp_probe.add_argument("--geoip-min-agree", type=int, default=2, help="多源国家检测至少需要几个检测源结果一致，不一致则剔除（默认：2）")
     grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
     grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速主 URL，失败或异常响应时自动回退到 proof.ovh.net / cdn.kernel.org（默认：{DEFAULT_SPEED_URL}）")
     grp_probe.add_argument("--speed-timeout", type=float, default=8.0, help="单节点下载测速总超时时间，单位秒（默认：8.0）")
@@ -1920,6 +2164,7 @@ def main() -> None:
     grp_gist.add_argument("--gist-public", action="store_true", help="首次新建 Gist 时设为公开（默认创建私有 Secret Gist）")
     grp_gist.add_argument("--gist-retries", type=int, default=3, help="推送 Gist 遇到网络错误/限流/5xx 时的最大重试次数（默认：3）")
     grp_gist.add_argument("--gh-proxy", default=os.environ.get("GH_PROXY", "https://gh-proxy.com"), help="GitHub Gist 推送代理前缀；设为空字符串 \"\" 可直连 api.github.com（默认：https://gh-proxy.com，亦支持 GH_PROXY 环境变量）")
+    grp_gist.add_argument("--no-gist-countries", action="store_true", help="推送 Gist 时不附带 --country-out-dir 中按国家拆分的配置文件")
     args = parser.parse_args()
 
     if args.list_subs or args.remove_sub or args.prune_failed_subs or args.clear_subs:
@@ -1965,6 +2210,11 @@ def main() -> None:
                     file_labels[fname] = label
             else:
                 print(f"提示：未找到本地文件（{abs_p}），跳过上传 {label}。")
+
+        if not args.no_gist_countries and args.country_out_dir.strip():
+            for fname, (cc, content) in _collect_country_files_from_dir(args.country_out_dir.strip()).items():
+                extra_files[fname] = content
+                file_labels[fname] = f"YAML 订阅（{format_country_label(cc)}）"
 
         env_token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not env_token:
@@ -2223,10 +2473,11 @@ def main() -> None:
             raise RuntimeError(f"临时 Mihomo 内核启动失败，已保留临时配置文件供排查：{os.path.abspath(temp_cfg_path)}")
 
         probe_urls = [u.strip() for u in args.probe_url if u.strip()] or DEFAULT_PROBE_URLS
+        geoip_urls = [u.strip() for u in args.geoip_url if u.strip()] or DEFAULT_GEOIP_URLS
         speed_desc = f"，最低下载速度 >= {args.min_speed:g} KB/s" if args.min_speed > 0 else "，跳过下载测速"
         print(
             f"[3/5] 并发检测 {len(proxies)} 个节点（任一网址延迟 <= {args.max_latency}ms，单次超时 {args.timeout:g}s"
-            f"{speed_desc}，测速目标：{', '.join(probe_urls)}）..."
+            f"{speed_desc}，多源国家校验 >= {args.geoip_min_agree}/{len(geoip_urls)} 一致，测速目标：{', '.join(probe_urls)}）..."
         )
         probe_stats: Dict[str, Any] = {
             "urls": {u: {"ok": 0, "fail": 0, "reasons": {}} for u in probe_urls},
@@ -2238,6 +2489,7 @@ def main() -> None:
             "speed_too_slow_kbps": [],
             "cn_excluded": 0,
             "unknown_country_excluded": 0,
+            "country_mismatch": 0,
         }
         stats_lock = threading.Lock()
 
@@ -2267,6 +2519,8 @@ def main() -> None:
                     stop_event,
                     detail,
                     slot_api_sess,
+                    geoip_urls=geoip_urls,
+                    geoip_min_agree=args.geoip_min_agree,
                 )
                 return res, node_name, detail
             finally:
@@ -2394,7 +2648,7 @@ def main() -> None:
             reason_str = ", ".join(f"{k}:{v}" for k, v in st["reasons"].items())
             reason_part = f" ({reason_str})" if reason_str else ""
             print(f"  - {u} -> 成功 {st['ok']} | 失败 {st['fail']}{reason_part}")
-        if probe_stats["latency_exceeded"] or probe_stats["speed_failed"] or probe_stats["speed_too_slow"] or probe_stats["api_switch_failed"] or probe_stats["cn_excluded"] or probe_stats["unknown_country_excluded"]:
+        if probe_stats["latency_exceeded"] or probe_stats["speed_failed"] or probe_stats["speed_too_slow"] or probe_stats["api_switch_failed"] or probe_stats["cn_excluded"] or probe_stats["unknown_country_excluded"] or probe_stats["country_mismatch"]:
             lat_list = probe_stats.get("latency_exceeded_ms", [])
             lat_range = (
                 f"（上限 {args.max_latency}ms，实测 {min(lat_list)}~{max(lat_list)}ms）"
@@ -2413,7 +2667,8 @@ def main() -> None:
                 f"下载速度低于阈值 {probe_stats['speed_too_slow']}{spd_range} | "
                 f"内核切换失败 {probe_stats['api_switch_failed']} | "
                 f"中国节点剔除 {probe_stats['cn_excluded']} | "
-                f"国家未知剔除 {probe_stats['unknown_country_excluded']}"
+                f"国家未知剔除 {probe_stats['unknown_country_excluded']} | "
+                f"国家检测不一致 {probe_stats['country_mismatch']}"
             )
     except KeyboardInterrupt:
         interrupted = True
@@ -2587,6 +2842,16 @@ def main() -> None:
         v2rayn_filename = args.gist_v2rayn_file.strip() or os.path.basename(v2rayn_abs) or "v2rayn_filtered.txt"
         print(f"已写入本地 v2rayN Base64 订阅：{v2rayn_abs}")
 
+    country_written: List[tuple] = []
+    if args.country_out_dir.strip():
+        country_cfgs = build_country_configs(
+            final_cfg=final_cfg,
+            max_latency_ms=args.max_latency,
+            client_mixed_port=args.client_port,
+        )
+        country_written = write_country_configs(args.country_out_dir.strip(), country_cfgs)
+        print(f"已按国家拆分写入 {len(country_written)} 个配置文件至：{os.path.abspath(args.country_out_dir.strip())}")
+
     env_token = os.environ.get("GITHUB_TOKEN", "").strip()
     env_gist_id = (args.gist_id or os.environ.get("GIST_ID", "")).strip()
     if env_token:
@@ -2602,6 +2867,10 @@ def main() -> None:
         if raw_v2rayn_filename and raw_v2rayn_b64:
             extra_files[raw_v2rayn_filename] = raw_v2rayn_b64
             file_labels[raw_v2rayn_filename] = "Base64 订阅（过滤前全量 v2rayN）"
+        if not args.no_gist_countries and country_written:
+            for cc, fname, _fpath, yaml_str in country_written:
+                extra_files[fname] = yaml_str
+                file_labels[fname] = f"YAML 订阅（{format_country_label(cc)}）"
         _publish_to_gist_and_report(
             yaml_text=yaml_text,
             gist_filename=gist_filename,
