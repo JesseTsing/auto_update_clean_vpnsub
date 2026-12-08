@@ -1559,18 +1559,26 @@ def write_country_configs(
     dir_abs = os.path.abspath(country_out_dir)
     os.makedirs(dir_abs, exist_ok=True)
     for fn in os.listdir(dir_abs):
-        if fn.startswith("mihomo_filtered_") and fn.endswith(".yaml"):
+        if (fn.startswith("mihomo_filtered_") and fn.endswith(".yaml")) or (fn.startswith("v2rayn_filtered_") and fn.endswith(".txt")):
             try:
                 os.remove(os.path.join(dir_abs, fn))
             except OSError:
                 pass
     written: List[tuple] = []
     for cc, cfg in country_cfgs.items():
+        cc_label = format_country_label(cc)
         fname = f"mihomo_filtered_{cc}.yaml"
         fpath = os.path.join(dir_abs, fname)
         yaml_str = dump_yaml_no_alias(cfg)
         _atomic_write_text(fpath, yaml_str)
-        written.append((cc, fname, fpath, yaml_str))
+        written.append((cc, fname, fpath, yaml_str, f"YAML 订阅（{cc_label}）"))
+
+        v2_b64 = build_v2rayn_subscription(cfg.get("proxies", []))
+        if v2_b64:
+            v2_fname = f"v2rayn_filtered_{cc}.txt"
+            v2_fpath = os.path.join(dir_abs, v2_fname)
+            _atomic_write_text(v2_fpath, v2_b64)
+            written.append((cc, v2_fname, v2_fpath, v2_b64, f"Base64 订阅（{cc_label} v2rayN）"))
     return written
 
 
@@ -1579,16 +1587,22 @@ def _collect_country_files_from_dir(country_out_dir: str) -> Dict[str, tuple]:
     if not country_out_dir or not os.path.isdir(country_out_dir):
         return collected
     for fn in sorted(os.listdir(country_out_dir)):
-        m = re.match(r"^mihomo_filtered_([A-Za-z]{2})\.yaml$", fn)
-        if not m:
+        m_yaml = re.match(r"^mihomo_filtered_([A-Za-z]{2})\.yaml$", fn)
+        m_txt = re.match(r"^v2rayn_filtered_([A-Za-z]{2})\.txt$", fn)
+        if m_yaml:
+            cc = m_yaml.group(1).upper()
+            label = f"YAML 订阅（{format_country_label(cc)}）"
+        elif m_txt:
+            cc = m_txt.group(1).upper()
+            label = f"Base64 订阅（{format_country_label(cc)} v2rayN）"
+        else:
             continue
-        cc = m.group(1).upper()
         fpath = os.path.join(country_out_dir, fn)
         try:
             with open(fpath, "r", encoding="utf-8") as f:
                 content = f.read()
             if content.strip():
-                collected[fn] = (cc, content)
+                collected[fn] = (cc, content, label)
         except Exception:
             pass
     return collected
@@ -2132,7 +2146,7 @@ def main() -> None:
     grp_out.add_argument("--v2rayn-out", default="v2rayn_filtered.txt", help="输出过滤后可用节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_filtered.txt）")
     grp_out.add_argument("--raw-out", default="mihomo_all.yaml", help="输出过滤前历史全量节点 YAML 路径；设为空字符串 \"\" 可禁用（默认：mihomo_all.yaml）")
     grp_out.add_argument("--raw-v2rayn-out", default="v2rayn_all.txt", help="输出过滤前历史全量节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_all.txt）")
-    grp_out.add_argument("--country-out-dir", default="countries", help="按国家拆分输出 mihomo_filtered_<CC>.yaml 的目录；设为空字符串 \"\" 可禁用（默认：countries）")
+    grp_out.add_argument("--country-out-dir", default="countries", help="按国家拆分输出 mihomo_filtered_<CC>.yaml 与 v2rayn_filtered_<CC>.txt 的目录；设为空字符串 \"\" 可禁用（默认：countries）")
     grp_out.add_argument("--max-nodes", type=int, default=1000, help="filtered 与 all 输出文件各自最多保留的节点数（按速度与延迟排名截取前 N 名，设 <= 0 不限制；默认：1000）")
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
@@ -2212,9 +2226,9 @@ def main() -> None:
                 print(f"提示：未找到本地文件（{abs_p}），跳过上传 {label}。")
 
         if not args.no_gist_countries and args.country_out_dir.strip():
-            for fname, (cc, content) in _collect_country_files_from_dir(args.country_out_dir.strip()).items():
+            for fname, (_cc, content, c_label) in _collect_country_files_from_dir(args.country_out_dir.strip()).items():
                 extra_files[fname] = content
-                file_labels[fname] = f"YAML 订阅（{format_country_label(cc)}）"
+                file_labels[fname] = c_label
 
         env_token = os.environ.get("GITHUB_TOKEN", "").strip()
         if not env_token:
@@ -2850,7 +2864,7 @@ def main() -> None:
             client_mixed_port=args.client_port,
         )
         country_written = write_country_configs(args.country_out_dir.strip(), country_cfgs)
-        print(f"已按国家拆分写入 {len(country_written)} 个配置文件至：{os.path.abspath(args.country_out_dir.strip())}")
+        print(f"已按国家拆分写入 {len(country_written)} 个配置文件（{len(country_cfgs)} 个国家，含 YAML 与 v2rayN）至：{os.path.abspath(args.country_out_dir.strip())}")
 
     env_token = os.environ.get("GITHUB_TOKEN", "").strip()
     env_gist_id = (args.gist_id or os.environ.get("GIST_ID", "")).strip()
@@ -2868,9 +2882,9 @@ def main() -> None:
             extra_files[raw_v2rayn_filename] = raw_v2rayn_b64
             file_labels[raw_v2rayn_filename] = "Base64 订阅（过滤前全量 v2rayN）"
         if not args.no_gist_countries and country_written:
-            for cc, fname, _fpath, yaml_str in country_written:
-                extra_files[fname] = yaml_str
-                file_labels[fname] = f"YAML 订阅（{format_country_label(cc)}）"
+            for _cc, fname, _fpath, content_str, c_label in country_written:
+                extra_files[fname] = content_str
+                file_labels[fname] = c_label
         _publish_to_gist_and_report(
             yaml_text=yaml_text,
             gist_filename=gist_filename,

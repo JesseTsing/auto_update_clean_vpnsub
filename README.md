@@ -19,7 +19,7 @@
   - 通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days 3.0`）自动剔除；
   - `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 **3 天内曾通过筛选**的历史可用节点（本次实测节点优先排序），避免因瞬时网络抖动清空可用列表；
   - 通过 `--max-nodes`（默认 `1000`，`0` 不限制）按下载速度与延迟综合排名截取前 N 名，避免节点过多导致客户端卡顿。
-- **主配置 + 按国家拆分配置输出与 GitHub Gist 发布**：同时输出 `_filtered` 与 `_all` 的 4 份主订阅文件，并默认在 `countries/` 目录下为每个国家生成独立配置 `mihomo_filtered_<CC>.yaml`（`--country-out-dir`）；内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）将主配置与分国配置一并推送到 GitHub Gist（可加 `--no-gist-countries` 关闭分国上传）。
+- **主配置 + 按国家拆分配置输出与 GitHub Gist 发布**：同时输出 `_filtered` 与 `_all` 的 4 份主订阅文件，并默认在 `countries/` 目录下为每个国家生成独立配置 `mihomo_filtered_<CC>.yaml` 与 `v2rayn_filtered_<CC>.txt`（`--country-out-dir`）；内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）将主配置与分国配置一并推送到 GitHub Gist（可加 `--no-gist-countries` 关闭分国上传）。
 
 ## 多平台支持
 
@@ -122,7 +122,7 @@ python update_multi_sub_config.py --help
 | `--geoip-min-agree` | `2` | 多源 GeoIP 国家检测至少需要一致的源数量（不一致直接剔除） |
 | `--history-ttl-days` | `3.0` | 历史节点/订阅连续不可连接保留天数（`<= 0` 不淘汰） |
 | `--max-nodes` | `1000` | `filtered` 与 `all` 各自保留的排名靠前节点上限 |
-| `--country-out-dir` | `countries` | 按国家拆分输出 `mihomo_filtered_<CC>.yaml` 的目录（`""` 禁用） |
+| `--country-out-dir` | `countries` | 按国家拆分输出 `mihomo_filtered_<CC>.yaml` 与 `v2rayn_filtered_<CC>.txt` 的目录（`""` 禁用） |
 | `--gh-proxy` | `https://gh-proxy.com` | Gist 推送代理前缀（`""` 为直连） |
 | `--no-gist-countries` | `false` | 推送 Gist 时跳过分国配置文件 |
 
@@ -135,3 +135,4 @@ python update_multi_sub_config.py --help
 | `mihomo_all.yaml` | 过滤前历史全量安全节点 Mihomo 配置（按可用度与速度排名截取前 N 名） |
 | `v2rayn_all.txt` | 过滤前历史全量安全节点 v2rayN Base64 订阅 |
 | `countries/mihomo_filtered_<CC>.yaml` | 按国家拆分的独立 Mihomo 配置文件（随主流程及 `--push-local` 一并上传 Gist） |
+| `countries/v2rayn_filtered_<CC>.txt` | 按国家拆分的独立 v2rayN Base64 订阅文件（随主流程及 `--push-local` 一并上传 Gist） |
