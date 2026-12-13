@@ -36,6 +36,10 @@ DEFAULT_PROBE_URLS: List[str] = [
     "https://www.googlevideo.com/generate_204",
 ]
 
+FALLBACK_HEALTH_URL = "https://www.gstatic.com/generate_204"
+FALLBACK_INTERVAL_SEC = 30
+FALLBACK_TIMEOUT_MS = 2000
+
 DEFAULT_SPEED_URL = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 
 DEFAULT_SPEED_FALLBACK_URLS: List[str] = [
@@ -1408,10 +1412,11 @@ def build_final_config(
             "name": "故障转移(速度优先)",
             "type": "fallback",
             "proxies": all_valid_names,
-            "url": health_url,
+            "url": FALLBACK_HEALTH_URL,
             "expected-status": "204",
-            "interval": 120,
-            "timeout": max_latency_ms,
+            "interval": FALLBACK_INTERVAL_SEC,
+            "max-failed-times": 1,
+            "timeout": FALLBACK_TIMEOUT_MS,
             "lazy": True,
         },
         {
@@ -1444,10 +1449,11 @@ def build_final_config(
                 "name": g_name,
                 "type": "fallback",
                 "proxies": by_country[cc_label],
-                "url": health_url,
+                "url": FALLBACK_HEALTH_URL,
                 "expected-status": "204",
-                "interval": 120,
-                "timeout": max_latency_ms,
+                "interval": FALLBACK_INTERVAL_SEC,
+                "max-failed-times": 1,
+                "timeout": FALLBACK_TIMEOUT_MS,
                 "lazy": True,
             }
         )
@@ -1521,10 +1527,11 @@ def build_country_configs(
                     "name": "故障转移(速度优先)",
                     "type": "fallback",
                     "proxies": c_names,
-                    "url": health_url,
+                    "url": FALLBACK_HEALTH_URL,
                     "expected-status": "204",
-                    "interval": 120,
-                    "timeout": max_latency_ms,
+                    "interval": FALLBACK_INTERVAL_SEC,
+                    "max-failed-times": 1,
+                    "timeout": FALLBACK_TIMEOUT_MS,
                     "lazy": True,
                 },
                 {
@@ -1660,10 +1667,11 @@ def build_unfiltered_config(
             "name": "故障转移(速度优先)",
             "type": "fallback",
             "proxies": all_names,
-            "url": health_url,
+            "url": FALLBACK_HEALTH_URL,
             "expected-status": "204",
-            "interval": 120,
-            "timeout": max_latency_ms,
+            "interval": FALLBACK_INTERVAL_SEC,
+            "max-failed-times": 1,
+            "timeout": FALLBACK_TIMEOUT_MS,
             "lazy": True,
         },
         {
@@ -1695,10 +1703,11 @@ def build_unfiltered_config(
                 "name": f"{cc_label}-全部",
                 "type": "fallback",
                 "proxies": by_country[cc_label],
-                "url": health_url,
+                "url": FALLBACK_HEALTH_URL,
                 "expected-status": "204",
-                "interval": 120,
-                "timeout": max_latency_ms,
+                "interval": FALLBACK_INTERVAL_SEC,
+                "max-failed-times": 1,
+                "timeout": FALLBACK_TIMEOUT_MS,
                 "lazy": True,
             }
         )
