@@ -6,10 +6,10 @@
 
 - **多格式订阅并发拉取与重试**：支持 Clash YAML 与 Base64 / 明文节点 URI（`vmess`、`vless`、`trojan`、`ss` / SS2022、`hysteria2` / `hy2`、`tuic`、`socks5`、`http` / `https`），内置多线程并发与指数退避重试（`--sub-retries`，默认 `3`）。
 - **严格安全基线与畸形节点隔离**：
-  - 自动拦截**明文协议**（未开启 TLS 的 `socks5`/`http`/`vless`、无 TLS 且 `cipher: none/zero` 的 `vmess`）、**弱加密 SS**（仅保留 AEAD 与 SS2022）、**跳过证书校验**（`skip-cert-verify: true`）以及**私网 / 回环 IP**；
+  - 协议白名单仅保留现代加密协议（`vless`+TLS/Reality、加密 `vmess`、`trojan`、`ss` AEAD/SS2022、`hysteria2`/`hy2`、`tuic`、`wireguard`、`anytls`），无条件剔除 `http`/`https`/`socks`/`socks4`/`socks5`/`ssr`/`hysteria(v1)`（即使开启 TLS）；同时拦截**跳过证书校验**（`skip-cert-verify: true`）以及**私网 / 回环 IP**；
   - 结合 `mihomo -t` 自动隔离并剔除内核无法解析的畸形节点，避免启动失败。
 - **真实延迟 + 大文件 CDN 流式测速**：
-  - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 3 个纯海外 HTTPS 地址（`cloudflare.com/cdn-cgi/trace`、`gstatic.com/generate_204`、`googlevideo.com/generate_204`，任一达标即可）；
+  - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 6 个纯海外 HTTPS 地址（`gstatic.com/generate_204`、`cloudflare.com/cdn-cgi/trace`、`googlevideo.com/generate_204`、`captive.apple.com/hotspot-detect.html`、`checkip.amazonaws.com`、`github.com/robots.txt`），要求至少 **3/6** 达标（`--min-probe-ok 3`）且 `gstatic.com/generate_204` **必过**（`--required-probe-url`），并禁用重定向、严格校验 `204` 状态码与响应特征，防止劫持页或假连通节点混入；
   - 默认主测速源为 `dl.google.com`，并配置 `proof.ovh.net` 与 `cdn.kernel.org` 作为自动回退源；携带 `Range` 头限额读取（最大 `2MB`），自动过滤 `text/html` 错误页（含伪装 `octet-stream` 的 HTML）与过小响应（`< 32KB`）。
 - **多源 GeoIP 国家一致性校验、过滤与速度优先故障转移**：
   - 并发查询多个 GeoIP 检测源（默认 `cloudflare.com/cdn-cgi/trace`、`api.country.is`、`get.geojs.io/v1/ip/country.json`，可通过 `--geoip-url` 自定义），要求至少 `--geoip-min-agree`（默认 `2`）个源一致；**不同源检测结果不一致的节点直接剔除**，同时保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点；
@@ -17,7 +17,7 @@
   - 输出配置默认开启 IPv4/IPv6 双栈全网卡监听（`bind-address: "*"`、`external-controller: ":9090"`）。
 - **本地历史库、3 天保护合并与 Top-N 截断**：
   - 通过 `sub_node_history.json` 持久化订阅与节点，默认连续不可连接超过 **3 天**（`--history-ttl-days 3.0`）自动剔除；
-  - `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 会合并保留 **3 天内曾通过筛选**的历史可用节点（本次实测节点优先排序），避免因瞬时网络抖动清空可用列表；
+  - `mihomo_filtered.yaml` / `v2rayn_filtered.txt` 仅合并保留 **3 天内真正通过完整筛选**（`last_filtered_ok`）且**连续失败次数 `<= 2`**（`--history-max-fails 2`，连续 3 次失败即踢出）的历史可用节点（本次实测节点优先排序），不再回退合并仅 `last_ok` 的未验证节点；
   - 通过 `--max-nodes`（默认 `1000`，`0` 不限制）按下载速度与延迟综合排名截取前 N 名，避免节点过多导致客户端卡顿。
 - **主配置 + 按国家拆分配置输出与 GitHub Gist 发布**：同时输出 `_filtered` 与 `_all` 的 4 份主订阅文件，并默认在 `countries/` 目录下为每个国家生成独立配置 `mihomo_filtered_<CC>.yaml` 与 `v2rayn_filtered_<CC>.txt`（`--country-out-dir`）；内置 `--gh-proxy`（默认 `https://gh-proxy.com`，支持 `GH_PROXY` 环境变量）将主配置与分国配置一并推送到 GitHub Gist（可加 `--no-gist-countries` 关闭分国上传）。
 
@@ -115,12 +115,15 @@ python update_multi_sub_config.py --help
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--workers` | `16` | 并发检测通道数（每通道独立本地端口） |
-| `--max-latency` | `2500` | 单次请求最大允许延迟（ms） |
+| `--max-latency` | `1500` | 单次请求最大允许延迟（ms） |
 | `--timeout` | `3.0` | 单次网址探测超时（秒） |
+| `--min-probe-ok` | `3` | 6 个默认探测点中至少需要达标的网址数 |
+| `--required-probe-url` | `https://www.gstatic.com/generate_204` | 必过探测网址（严格 HTTP `204`，`""` 禁用） |
 | `--min-speed` | `200.0` | 最低下载速度门槛（KB/s，设为 `0` 跳过下载测速） |
 | `--speed-timeout` | `8.0` | 下载测速总超时（秒，单节点上限读取 2MB） |
 | `--geoip-min-agree` | `2` | 多源 GeoIP 国家检测至少需要一致的源数量（不一致直接剔除） |
 | `--history-ttl-days` | `3.0` | 历史节点/订阅连续不可连接保留天数（`<= 0` 不淘汰） |
+| `--history-max-fails` | `2` | 历史节点合并进 `filtered` 允许的最大连续失败次数（`< 0` 不限制） |
 | `--max-nodes` | `1000` | `filtered` 与 `all` 各自保留的排名靠前节点上限 |
 | `--country-out-dir` | `countries` | 按国家拆分输出 `mihomo_filtered_<CC>.yaml` 与 `v2rayn_filtered_<CC>.txt` 的目录（`""` 禁用） |
 | `--gh-proxy` | `https://gh-proxy.com` | Gist 推送代理前缀（`""` 为直连） |

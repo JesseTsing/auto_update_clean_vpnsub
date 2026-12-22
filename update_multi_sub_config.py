@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import requests
@@ -31,10 +31,17 @@ def dump_yaml_no_alias(data: Any, stream: Any = None) -> Any:
 GITHUB_API = "https://api.github.com"
 
 DEFAULT_PROBE_URLS: List[str] = [
-    "https://www.cloudflare.com/cdn-cgi/trace",
     "https://www.gstatic.com/generate_204",
+    "https://www.cloudflare.com/cdn-cgi/trace",
     "https://www.googlevideo.com/generate_204",
+    "https://captive.apple.com/hotspot-detect.html",
+    "https://checkip.amazonaws.com/",
+    "https://github.com/robots.txt",
 ]
+
+DEFAULT_REQUIRED_PROBE_URL = "https://www.gstatic.com/generate_204"
+DEFAULT_MIN_PROBE_OK = 3
+DEFAULT_HISTORY_MAX_FAILS = 2
 
 FALLBACK_HEALTH_URL = "https://www.gstatic.com/generate_204"
 FALLBACK_INTERVAL_SEC = 30
@@ -476,6 +483,10 @@ def parse_uri_proxy(uri: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+ALLOWED_PROXY_TYPES = {
+    "vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "tuic", "wireguard", "anytls",
+}
+
 SUPPORTED_SS_CIPHERS = {
     "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
     "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
@@ -533,14 +544,10 @@ def is_valid_proxy_node(node: Dict[str, Any]) -> bool:
         return False
 
     ptype = str(node.get("type") or "").strip().lower()
-    if not ptype:
+    if ptype not in ALLOWED_PROXY_TYPES:
         return False
 
-    if ptype in ("socks5", "socks", "http"):
-        if not _is_truthy_flag(node.get("tls")):
-            return False
-
-    elif ptype == "ss":
+    if ptype == "ss":
         cipher = str(node.get("cipher") or "").strip().lower()
         if cipher not in SUPPORTED_SS_CIPHERS:
             return False
@@ -1126,6 +1133,52 @@ def _verify_country_multi_source(
     return valid_codes[0], ip_addr, "ok", source_results
 
 
+def _validate_probe_response(url: str, status_code: int, body_text: str) -> Tuple[bool, str, str, str]:
+    url_lower = url.lower()
+    if "generate_204" in url_lower:
+        if status_code == 204:
+            return True, "", "", ""
+        return False, f"HTTP {status_code}(非204)", "", ""
+    if "cdn-cgi/trace" in url_lower:
+        if status_code != 200:
+            return False, f"HTTP {status_code}", "", ""
+        cc = ""
+        ip = ""
+        for line in body_text.splitlines():
+            sline = line.strip()
+            if sline.startswith("loc="):
+                cc = sline.split("=", 1)[1].strip().upper()
+            elif sline.startswith("ip="):
+                ip = sline.split("=", 1)[1].strip()
+        if len(cc) == 2 and ip:
+            return True, "", cc, ip
+        return False, "trace响应异常", "", ""
+    if "captive.apple.com" in url_lower:
+        if status_code != 200:
+            return False, f"HTTP {status_code}", "", ""
+        if "success" in body_text.lower():
+            return True, "", "", ""
+        return False, "Apple响应异常", "", ""
+    if "checkip.amazonaws.com" in url_lower:
+        if status_code != 200:
+            return False, f"HTTP {status_code}", "", ""
+        cand = body_text.strip()
+        try:
+            ipaddress.ip_address(cand)
+            return True, "", "", cand
+        except ValueError:
+            return False, "AWS IP响应异常", "", ""
+    if "github.com/robots.txt" in url_lower:
+        if status_code != 200:
+            return False, f"HTTP {status_code}", "", ""
+        if "user-agent" in body_text.lower():
+            return True, "", "", ""
+        return False, "GitHub响应异常", "", ""
+    if 200 <= status_code < 300:
+        return True, "", "", ""
+    return False, f"HTTP {status_code}", "", ""
+
+
 def probe_single_node(
     node: Dict[str, Any],
     group_name: str,
@@ -1145,6 +1198,8 @@ def probe_single_node(
     api_session: Optional[requests.Session] = None,
     geoip_urls: Optional[List[str]] = None,
     geoip_min_agree: int = 2,
+    min_probe_ok: int = DEFAULT_MIN_PROBE_OK,
+    required_probe_url: str = DEFAULT_REQUIRED_PROBE_URL,
 ) -> Optional[Dict[str, Any]]:
     if detail_out is not None:
         detail_out["url_results"] = []
@@ -1208,18 +1263,14 @@ def probe_single_node(
             sess.proxies.update(proxies)
             start = time.perf_counter()
             try:
-                r = sess.get(url, timeout=timeout_sec)
-                r.raise_for_status()
+                r = sess.get(url, timeout=timeout_sec, allow_redirects=False)
                 elapsed_ms = int((time.perf_counter() - start) * 1000)
+                body_text = r.content.decode("utf-8", errors="replace")
+                ok, err_reason, cc, ip = _validate_probe_response(url, r.status_code, body_text)
+                if not ok:
+                    _record_url_stat(stats, stats_lock, url, False, err_reason)
+                    return url, host, None, err_reason, "", ""
                 _record_url_stat(stats, stats_lock, url, True)
-                cc = ""
-                ip = ""
-                if "cdn-cgi/trace" in url:
-                    for line in r.text.splitlines():
-                        if line.startswith("loc="):
-                            cc = line.split("=", 1)[1].strip().upper()
-                        elif line.startswith("ip="):
-                            ip = line.split("=", 1)[1].strip()
                 return url, host, elapsed_ms, "", cc, ip
             except Exception as exc:
                 if stop_event and stop_event.is_set():
@@ -1250,10 +1301,14 @@ def probe_single_node(
                 detail_out["url_results"].append((host, f"{elapsed_ms}ms"))
             if cc:
                 country_code = cc
-            if ip:
+            if ip and (not ip_addr or "cdn-cgi/trace" in url):
                 ip_addr = ip
         elif err and detail_out is not None:
             detail_out["url_results"].append((host, err))
+
+    effective_min_ok = min(max(1, int(min_probe_ok)), len(urls))
+    req_url = (required_probe_url or "").strip()
+    enforce_req = bool(req_url and req_url in urls)
 
     if not latencies:
         if detail_out is not None:
@@ -1261,13 +1316,42 @@ def probe_single_node(
             detail_out["reason"] = "全部测速网址均不可用"
         return None
 
+    if enforce_req and req_url not in url_latencies:
+        _inc_stat(stats, stats_lock, "required_url_failed")
+        if detail_out is not None:
+            detail_out["reachable"] = False
+            req_host = urllib.parse.urlparse(req_url).netloc or req_url
+            detail_out["reason"] = f"必过测速点不可用 ({req_host})"
+        return None
+
+    if len(latencies) < effective_min_ok:
+        _inc_stat(stats, stats_lock, "probe_quorum_failed")
+        if detail_out is not None:
+            detail_out["reachable"] = False
+            detail_out["reason"] = f"连通测速点不足 ({len(latencies)}/{len(urls)} < {effective_min_ok})"
+        return None
+
     if detail_out is not None:
         detail_out["reachable"] = True
         if country_code and len(country_code) == 2:
             detail_out["country_code"] = country_code
 
-    passing_latencies = [ms for ms in latencies if ms <= max_latency_ms]
-    if not passing_latencies:
+    passing_urls = {u: ms for u, ms in url_latencies.items() if ms <= max_latency_ms}
+    if enforce_req and req_url not in passing_urls:
+        req_lat = url_latencies[req_url]
+        if stats is not None:
+            if stats_lock is not None:
+                with stats_lock:
+                    stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
+                    stats.setdefault("latency_exceeded_ms", []).append(req_lat)
+            else:
+                stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
+                stats.setdefault("latency_exceeded_ms", []).append(req_lat)
+        if detail_out is not None:
+            detail_out["reason"] = f"必过测速点延迟超限 {req_lat}ms > {max_latency_ms}ms"
+        return None
+
+    if len(passing_urls) < effective_min_ok:
         min_lat = min(latencies)
         if stats is not None:
             if stats_lock is not None:
@@ -1278,10 +1362,10 @@ def probe_single_node(
                 stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
                 stats.setdefault("latency_exceeded_ms", []).append(min_lat)
         if detail_out is not None:
-            detail_out["reason"] = f"最低延迟超限 {min_lat}ms > {max_latency_ms}ms"
+            detail_out["reason"] = f"达标测速点不足 ({len(passing_urls)}/{len(urls)} < {effective_min_ok}，上限 {max_latency_ms}ms)"
         return None
 
-    avg_latency_ms = int(round(sum(passing_latencies) / len(passing_latencies)))
+    avg_latency_ms = int(round(sum(passing_urls.values()) / len(passing_urls)))
 
     speed_kbps = 0.0
     if min_speed_kbps > 0 and speed_url:
@@ -2076,8 +2160,9 @@ def merge_history_valid_results(
     now_ts: float,
     ttl_sec: float,
     default_latency_ms: int,
+    max_fails: int = DEFAULT_HISTORY_MAX_FAILS,
 ) -> int:
-    """将历史库中在 TTL 期限内曾通过筛选的节点合并进 valid_results（去重并跳过 CN 节点）。"""
+    """将历史库中在 TTL 期限内曾通过筛选且连续失败次数未超限的节点合并进 valid_results（去重并跳过 CN 节点）。"""
     valid_fps = {_proxy_fingerprint(item["node"]) for item in valid_results if isinstance(item.get("node"), dict)}
     merged_count = 0
     for fp, entry in history_nodes.items():
@@ -2086,8 +2171,10 @@ def merge_history_valid_results(
         node = entry.get("node")
         if not isinstance(node, dict) or not is_valid_proxy_node(node):
             continue
-        last_fok = float(entry["last_filtered_ok"]) if "last_filtered_ok" in entry else float(entry.get("last_ok") or 0.0)
+        last_fok = float(entry.get("last_filtered_ok") or 0.0)
         if last_fok <= 0:
+            continue
+        if max_fails >= 0 and int(entry.get("fail_count") or 0) > max_fails:
             continue
         if ttl_sec > 0 and (now_ts - last_fok) > ttl_sec:
             continue
@@ -2160,9 +2247,11 @@ def main() -> None:
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
     grp_probe.add_argument("--workers", type=int, default=16, help="并发检测线程数，每线程独占独立本地端口（默认：16，建议 8~32）")
-    grp_probe.add_argument("--max-latency", type=int, default=2500, help="单次请求最大允许真实延迟，单位 ms（默认：2500）")
+    grp_probe.add_argument("--max-latency", type=int, default=1500, help="单次请求最大允许真实延迟，单位 ms（默认：1500）")
     grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
-    grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；并行检测，任一网址延迟达标即选入；默认测 Cloudflare/Gstatic/GoogleVideo）")
+    grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；默认探测 gstatic/cloudflare/googlevideo/apple/amazonaws/github 共 6 个地址）")
+    grp_probe.add_argument("--min-probe-ok", type=int, default=DEFAULT_MIN_PROBE_OK, help=f"多测速点至少需要几个网址延迟达标才算通过（默认：{DEFAULT_MIN_PROBE_OK}）")
+    grp_probe.add_argument("--required-probe-url", default=DEFAULT_REQUIRED_PROBE_URL, help=f"必过测速网址（若在测速列表中则必须通过且达标）；设为空字符串 \"\" 可关闭（默认：{DEFAULT_REQUIRED_PROBE_URL}）")
     grp_probe.add_argument("--geoip-url", action="append", default=[], help="多源国家 IP 检测接口（可多次传入，默认 Cloudflare + api.country.is + geojs.io）")
     grp_probe.add_argument("--geoip-min-agree", type=int, default=2, help="多源国家检测至少需要几个检测源结果一致，不一致则剔除（默认：2）")
     grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
@@ -2172,6 +2261,7 @@ def main() -> None:
     grp_hist = parser.add_argument_group("4. 本地历史库与手动清理订阅")
     grp_hist.add_argument("--history-file", default="sub_node_history.json", help="本地历史订阅与节点库 JSON 文件路径；设为空字符串 \"\" 可禁用历史功能（默认：sub_node_history.json）")
     grp_hist.add_argument("--history-ttl-days", type=float, default=3.0, help="历史订阅或节点连续不可连接超过多少天自动剔除；设 <= 0 不剔除（默认：3.0）")
+    grp_hist.add_argument("--history-max-fails", type=int, default=DEFAULT_HISTORY_MAX_FAILS, help=f"历史节点合并进 filtered 允许的最大连续失败次数，超过即踢出；设 < 0 不限制（默认：{DEFAULT_HISTORY_MAX_FAILS}）")
     grp_hist.add_argument("--list-subs", action="store_true", help="列出本地历史库中保存的所有订阅链接、失败次数与最近成功时间后退出")
     grp_hist.add_argument("--remove-sub", action="append", default=[], help="从本地历史库删除指定订阅（支持序号、完整链接或关键字，可多次传入）后退出")
     grp_hist.add_argument("--prune-failed-subs", action="store_true", help="立即清理本地历史库中所有拉取失败（fail_count > 0）的订阅链接后退出")
@@ -2497,14 +2587,19 @@ def main() -> None:
 
         probe_urls = [u.strip() for u in args.probe_url if u.strip()] or DEFAULT_PROBE_URLS
         geoip_urls = [u.strip() for u in args.geoip_url if u.strip()] or DEFAULT_GEOIP_URLS
+        effective_min_ok = min(max(1, int(args.min_probe_ok)), len(probe_urls))
+        req_url = (args.required_probe_url or "").strip()
+        req_desc = f"，必过：{req_url}" if req_url and req_url in probe_urls else ""
         speed_desc = f"，最低下载速度 >= {args.min_speed:g} KB/s" if args.min_speed > 0 else "，跳过下载测速"
         print(
-            f"[3/5] 并发检测 {len(proxies)} 个节点（任一网址延迟 <= {args.max_latency}ms，单次超时 {args.timeout:g}s"
+            f"[3/5] 并发检测 {len(proxies)} 个节点（>= {effective_min_ok}/{len(probe_urls)} 达标且延迟 <= {args.max_latency}ms{req_desc}，单次超时 {args.timeout:g}s"
             f"{speed_desc}，多源国家校验 >= {args.geoip_min_agree}/{len(geoip_urls)} 一致，测速目标：{', '.join(probe_urls)}）..."
         )
         probe_stats: Dict[str, Any] = {
             "urls": {u: {"ok": 0, "fail": 0, "reasons": {}} for u in probe_urls},
             "api_switch_failed": 0,
+            "required_url_failed": 0,
+            "probe_quorum_failed": 0,
             "latency_exceeded": 0,
             "latency_exceeded_ms": [],
             "speed_failed": 0,
@@ -2544,6 +2639,8 @@ def main() -> None:
                     slot_api_sess,
                     geoip_urls=geoip_urls,
                     geoip_min_agree=args.geoip_min_agree,
+                    min_probe_ok=args.min_probe_ok,
+                    required_probe_url=args.required_probe_url,
                 )
                 return res, node_name, detail
             finally:
@@ -2624,15 +2721,16 @@ def main() -> None:
                         n_entry["last_attempt"] = ts_now
                         if detected_cc:
                             n_entry["country_code"] = detected_cc
-                        if res is not None or detail.get("reachable"):
-                            n_entry["last_ok"] = ts_now
-                            n_entry["fail_count"] = 0
-                        else:
-                            n_entry["fail_count"] = int(n_entry.get("fail_count") or 0) + 1
                         if res is not None:
+                            n_entry["last_ok"] = ts_now
                             n_entry["last_filtered_ok"] = ts_now
+                            n_entry["fail_count"] = 0
                             n_entry["last_latency_ms"] = int(res["latency_ms"])
                             n_entry["last_speed_kbps"] = float(res.get("speed_kbps") or 0.0)
+                        else:
+                            if detail.get("reachable"):
+                                n_entry["last_ok"] = ts_now
+                            n_entry["fail_count"] = int(n_entry.get("fail_count") or 0) + 1
                 if res:
                     valid_results.append(res)
                     spd_str = f" {res['speed_kbps']:6.1f}KB/s |" if res.get("speed_kbps") else ""
@@ -2671,7 +2769,17 @@ def main() -> None:
             reason_str = ", ".join(f"{k}:{v}" for k, v in st["reasons"].items())
             reason_part = f" ({reason_str})" if reason_str else ""
             print(f"  - {u} -> 成功 {st['ok']} | 失败 {st['fail']}{reason_part}")
-        if probe_stats["latency_exceeded"] or probe_stats["speed_failed"] or probe_stats["speed_too_slow"] or probe_stats["api_switch_failed"] or probe_stats["cn_excluded"] or probe_stats["unknown_country_excluded"] or probe_stats["country_mismatch"]:
+        if (
+            probe_stats["required_url_failed"]
+            or probe_stats["probe_quorum_failed"]
+            or probe_stats["latency_exceeded"]
+            or probe_stats["speed_failed"]
+            or probe_stats["speed_too_slow"]
+            or probe_stats["api_switch_failed"]
+            or probe_stats["cn_excluded"]
+            or probe_stats["unknown_country_excluded"]
+            or probe_stats["country_mismatch"]
+        ):
             lat_list = probe_stats.get("latency_exceeded_ms", [])
             lat_range = (
                 f"（上限 {args.max_latency}ms，实测 {min(lat_list)}~{max(lat_list)}ms）"
@@ -2685,7 +2793,9 @@ def main() -> None:
                 else ""
             )
             print(
-                f"  - 其它淘汰：延迟超限 {probe_stats['latency_exceeded']}{lat_range} | "
+                f"  - 其它淘汰：必过点失败 {probe_stats['required_url_failed']} | "
+                f"连通点不足 {probe_stats['probe_quorum_failed']} | "
+                f"延迟超限 {probe_stats['latency_exceeded']}{lat_range} | "
                 f"下载测速失败 {probe_stats['speed_failed']} | "
                 f"下载速度低于阈值 {probe_stats['speed_too_slow']}{spd_range} | "
                 f"内核切换失败 {probe_stats['api_switch_failed']} | "
@@ -2831,6 +2941,7 @@ def main() -> None:
             now_ts=time.time(),
             ttl_sec=ttl_sec,
             default_latency_ms=args.max_latency,
+            max_fails=args.history_max_fails,
         )
 
     if not valid_results:
