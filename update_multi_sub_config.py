@@ -40,7 +40,7 @@ DEFAULT_PROBE_URLS: List[str] = [
 ]
 
 DEFAULT_REQUIRED_PROBE_URL = "https://www.gstatic.com/generate_204"
-DEFAULT_MIN_PROBE_OK = 3
+DEFAULT_MIN_PROBE_OK = 6
 DEFAULT_HISTORY_MAX_FAILS = 2
 
 FALLBACK_HEALTH_URL = "https://www.gstatic.com/generate_204"
@@ -61,7 +61,15 @@ DEFAULT_GEOIP_URLS: List[str] = [
     "https://www.cloudflare.com/cdn-cgi/trace",
     "https://api.country.is/",
     "https://get.geojs.io/v1/ip/country.json",
+    "https://ipinfo.io/country",
+    "https://api.ip.sb/geoip",
+    "https://ifconfig.co/country-iso",
+    "https://ipwho.is/",
+    "https://ipleak.net/json/",
+    "https://api.ipquery.io/?format=json",
 ]
+
+DEFAULT_GEOIP_MIN_AGREE = 0
 
 
 def _resolve_mihomo_path(mihomo_arg: str) -> str:
@@ -1061,7 +1069,22 @@ def _parse_geoip_response(url: str, text: str) -> tuple:
         try:
             data = json.loads(body)
             if isinstance(data, dict):
-                raw_cc = data.get("country") or data.get("country_code") or data.get("countryCode") or ""
+                raw_cc = (
+                    data.get("country_code")
+                    or data.get("countryCode")
+                    or data.get("cc")
+                    or ""
+                )
+                if not raw_cc and isinstance(data.get("location"), dict):
+                    raw_cc = (
+                        data["location"].get("country_code")
+                        or data["location"].get("countryCode")
+                        or ""
+                    )
+                if not raw_cc:
+                    cand_country = str(data.get("country") or "").strip()
+                    if len(cand_country) == 2 and cand_country.isalpha() and cand_country.isascii():
+                        raw_cc = cand_country
                 cc = str(raw_cc).strip().upper()
                 raw_ip = data.get("ip") or data.get("query") or ""
                 ip = str(raw_ip).strip()
@@ -1071,6 +1094,8 @@ def _parse_geoip_response(url: str, text: str) -> tuple:
         cc = body.upper()
     if cc == "UK":
         cc = "GB"
+    if not (len(cc) == 2 and cc.isalpha() and cc.isascii()):
+        cc = ""
     return cc, ip
 
 
@@ -1078,7 +1103,7 @@ def _verify_country_multi_source(
     proxies: Dict[str, str],
     timeout_sec: float,
     geoip_urls: List[str],
-    min_agree: int = 2,
+    min_agree: int = DEFAULT_GEOIP_MIN_AGREE,
     cached_cf_cc: str = "",
     cached_cf_ip: str = "",
     stop_event: Optional[threading.Event] = None,
@@ -1105,7 +1130,8 @@ def _verify_country_multi_source(
                 sess.proxies.update(proxies)
                 r = sess.get(u, timeout=req_timeout)
                 r.raise_for_status()
-                cc, ip = _parse_geoip_response(u, r.text)
+                body_text = r.content.decode("utf-8", errors="replace")
+                cc, ip = _parse_geoip_response(u, body_text)
                 return u, cc, ip
         except Exception:
             return u, "", ""
@@ -1125,12 +1151,17 @@ def _verify_country_multi_source(
             source_results[u] = cc
 
     valid_codes = list(source_results.values())
+    req_agree = (len(urls) // 2 + 1) if min_agree <= 0 else max(1, min(min_agree, len(urls)))
+    counts: Dict[str, int] = {}
+    for code in valid_codes:
+        counts[code] = counts.get(code, 0) + 1
+    if counts:
+        top_cc, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+        if top_cnt >= req_agree:
+            return top_cc, ip_addr, "ok", source_results
     if len(set(valid_codes)) > 1:
         return "", ip_addr, "mismatch", source_results
-    req_agree = max(1, min(min_agree, len(urls)))
-    if len(valid_codes) < req_agree:
-        return "", ip_addr, "insufficient", source_results
-    return valid_codes[0], ip_addr, "ok", source_results
+    return "", ip_addr, "insufficient", source_results
 
 
 def _validate_probe_response(url: str, status_code: int, body_text: str) -> Tuple[bool, str, str, str]:
@@ -1197,7 +1228,7 @@ def probe_single_node(
     detail_out: Optional[Dict[str, Any]] = None,
     api_session: Optional[requests.Session] = None,
     geoip_urls: Optional[List[str]] = None,
-    geoip_min_agree: int = 2,
+    geoip_min_agree: int = DEFAULT_GEOIP_MIN_AGREE,
     min_probe_ok: int = DEFAULT_MIN_PROBE_OK,
     required_probe_url: str = DEFAULT_REQUIRED_PROBE_URL,
 ) -> Optional[Dict[str, Any]]:
@@ -1413,8 +1444,10 @@ def probe_single_node(
             detail_out["reason"] = f"多源国家检测不一致 ({detail_str})"
         return None
     if geo_status == "insufficient":
+        _inc_stat(stats, stats_lock, "country_insufficient")
         if detail_out is not None:
-            detail_out["reason"] = f"多源国家检测有效源不足 ({len(geo_sources)}/{max(1, min(geoip_min_agree, len(geo_list)))})"
+            effective_geo_agree = (len(geo_list) // 2 + 1) if geoip_min_agree <= 0 else max(1, min(geoip_min_agree, len(geo_list)))
+            detail_out["reason"] = f"多源国家检测有效源不足 ({len(geo_sources)}/{effective_geo_agree})"
         return None
 
     country_code = verified_cc
@@ -2247,13 +2280,13 @@ def main() -> None:
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
     grp_probe.add_argument("--workers", type=int, default=16, help="并发检测线程数，每线程独占独立本地端口（默认：16，建议 8~32）")
-    grp_probe.add_argument("--max-latency", type=int, default=1500, help="单次请求最大允许真实延迟，单位 ms（默认：1500）")
+    grp_probe.add_argument("--max-latency", type=int, default=1000, help="单次请求最大允许真实延迟，单位 ms（默认：1000）")
     grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
     grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；默认探测 gstatic/cloudflare/googlevideo/apple/amazonaws/github 共 6 个地址）")
     grp_probe.add_argument("--min-probe-ok", type=int, default=DEFAULT_MIN_PROBE_OK, help=f"多测速点至少需要几个网址延迟达标才算通过（默认：{DEFAULT_MIN_PROBE_OK}）")
     grp_probe.add_argument("--required-probe-url", default=DEFAULT_REQUIRED_PROBE_URL, help=f"必过测速网址（若在测速列表中则必须通过且达标）；设为空字符串 \"\" 可关闭（默认：{DEFAULT_REQUIRED_PROBE_URL}）")
-    grp_probe.add_argument("--geoip-url", action="append", default=[], help="多源国家 IP 检测接口（可多次传入，默认 Cloudflare + api.country.is + geojs.io）")
-    grp_probe.add_argument("--geoip-min-agree", type=int, default=2, help="多源国家检测至少需要几个检测源结果一致，不一致则剔除（默认：2）")
+    grp_probe.add_argument("--geoip-url", action="append", default=[], help="多源国家 IP 检测接口（可多次传入，默认 Cloudflare + country.is + geojs + ipinfo + ip.sb + ifconfig.co + ipwho.is + ipleak + ipquery 共 9 个）")
+    grp_probe.add_argument("--geoip-min-agree", type=int, default=DEFAULT_GEOIP_MIN_AGREE, help="多源国家检测至少需要几个检测源达成一致；<= 0 表示超过半数一致（默认：0，即 5/9）")
     grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
     grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速主 URL，失败或异常响应时自动回退到 proof.ovh.net / cdn.kernel.org（默认：{DEFAULT_SPEED_URL}）")
     grp_probe.add_argument("--speed-timeout", type=float, default=8.0, help="单节点下载测速总超时时间，单位秒（默认：8.0）")
@@ -2587,13 +2620,14 @@ def main() -> None:
 
         probe_urls = [u.strip() for u in args.probe_url if u.strip()] or DEFAULT_PROBE_URLS
         geoip_urls = [u.strip() for u in args.geoip_url if u.strip()] or DEFAULT_GEOIP_URLS
+        effective_geo_agree = (len(geoip_urls) // 2 + 1) if args.geoip_min_agree <= 0 else max(1, min(args.geoip_min_agree, len(geoip_urls)))
         effective_min_ok = min(max(1, int(args.min_probe_ok)), len(probe_urls))
         req_url = (args.required_probe_url or "").strip()
         req_desc = f"，必过：{req_url}" if req_url and req_url in probe_urls else ""
         speed_desc = f"，最低下载速度 >= {args.min_speed:g} KB/s" if args.min_speed > 0 else "，跳过下载测速"
         print(
             f"[3/5] 并发检测 {len(proxies)} 个节点（>= {effective_min_ok}/{len(probe_urls)} 达标且延迟 <= {args.max_latency}ms{req_desc}，单次超时 {args.timeout:g}s"
-            f"{speed_desc}，多源国家校验 >= {args.geoip_min_agree}/{len(geoip_urls)} 一致，测速目标：{', '.join(probe_urls)}）..."
+            f"{speed_desc}，多源国家校验 >= {effective_geo_agree}/{len(geoip_urls)} 一致，测速目标：{', '.join(probe_urls)}）..."
         )
         probe_stats: Dict[str, Any] = {
             "urls": {u: {"ok": 0, "fail": 0, "reasons": {}} for u in probe_urls},
@@ -2608,6 +2642,7 @@ def main() -> None:
             "cn_excluded": 0,
             "unknown_country_excluded": 0,
             "country_mismatch": 0,
+            "country_insufficient": 0,
         }
         stats_lock = threading.Lock()
 
@@ -2779,6 +2814,7 @@ def main() -> None:
             or probe_stats["cn_excluded"]
             or probe_stats["unknown_country_excluded"]
             or probe_stats["country_mismatch"]
+            or probe_stats["country_insufficient"]
         ):
             lat_list = probe_stats.get("latency_exceeded_ms", [])
             lat_range = (
@@ -2801,7 +2837,8 @@ def main() -> None:
                 f"内核切换失败 {probe_stats['api_switch_failed']} | "
                 f"中国节点剔除 {probe_stats['cn_excluded']} | "
                 f"国家未知剔除 {probe_stats['unknown_country_excluded']} | "
-                f"国家检测不一致 {probe_stats['country_mismatch']}"
+                f"国家检测不一致 {probe_stats['country_mismatch']} | "
+                f"国家源不足 {probe_stats['country_insufficient']}"
             )
     except KeyboardInterrupt:
         interrupted = True

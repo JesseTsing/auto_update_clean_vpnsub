@@ -9,10 +9,10 @@
   - 协议白名单仅保留现代加密协议（`vless`+TLS/Reality、加密 `vmess`、`trojan`、`ss` AEAD/SS2022、`hysteria2`/`hy2`、`tuic`、`wireguard`、`anytls`），无条件剔除 `http`/`https`/`socks`/`socks4`/`socks5`/`ssr`/`hysteria(v1)`（即使开启 TLS）；同时拦截**跳过证书校验**（`skip-cert-verify: true`）以及**私网 / 回环 IP**；
   - 结合 `mihomo -t` 自动隔离并剔除内核无法解析的畸形节点，避免启动失败。
 - **真实延迟 + 大文件 CDN 流式测速**：
-  - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 6 个纯海外 HTTPS 地址（`gstatic.com/generate_204`、`cloudflare.com/cdn-cgi/trace`、`googlevideo.com/generate_204`、`captive.apple.com/hotspot-detect.html`、`checkip.amazonaws.com`、`github.com/robots.txt`），要求至少 **3/6** 达标（`--min-probe-ok 3`）且 `gstatic.com/generate_204` **必过**（`--required-probe-url`），并禁用重定向、严格校验 `204` 状态码与响应特征，防止劫持页或假连通节点混入；
+  - 通过临时 Mihomo 内核为每个并发通道分配独立本地端口（`listeners` + `PROBE_POOL_*`），并行探测 6 个纯海外 HTTPS 地址（`gstatic.com/generate_204`、`cloudflare.com/cdn-cgi/trace`、`googlevideo.com/generate_204`、`captive.apple.com/hotspot-detect.html`、`checkip.amazonaws.com`、`github.com/robots.txt`），要求 **6/6 全部达标**（`--min-probe-ok 6`）且 `gstatic.com/generate_204` **必过**（`--required-probe-url`），并禁用重定向、严格校验 `204` 状态码与响应特征，防止劫持页或假连通节点混入；
   - 默认主测速源为 `dl.google.com`，并配置 `proof.ovh.net` 与 `cdn.kernel.org` 作为自动回退源；携带 `Range` 头限额读取（最大 `2MB`），自动过滤 `text/html` 错误页（含伪装 `octet-stream` 的 HTML）与过小响应（`< 32KB`）。
 - **多源 GeoIP 国家一致性校验、过滤与速度优先故障转移**：
-  - 并发查询多个 GeoIP 检测源（默认 `cloudflare.com/cdn-cgi/trace`、`api.country.is`、`get.geojs.io/v1/ip/country.json`，可通过 `--geoip-url` 自定义），要求至少 `--geoip-min-agree`（默认 `2`）个源一致；**不同源检测结果不一致的节点直接剔除**，同时保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点；
+  - 并发查询 9 个 GeoIP 检测源（默认 `cloudflare.com/cdn-cgi/trace`、`api.country.is`、`get.geojs.io/v1/ip/country.json`、`ipinfo.io/country`、`api.ip.sb/geoip`、`ifconfig.co/country-iso`、`ipwho.is`、`ipleak.net/json`、`api.ipquery.io`，可通过 `--geoip-url` 自定义），默认要求**超过半数一致**（`--geoip-min-agree 0`，即 `>= 5/9`）；不足半数一致（冲突或返回源不足）的节点直接剔除，同时保留 `HK`/`TW`/`MO`，自动剔除 `CN` 中国大陆节点与 `UN`/`XX` 无法识别国家的节点；
   - 生成 **`故障转移(速度优先)`**（`type: fallback`）及按国家划分的 **`{国家}-可用` / `{国家}-全部`**（`type: fallback`）策略组，配合 `gstatic.com/generate_204` 与 `expected-status: "204"` 屏蔽返回劫持页的假低延迟节点，当前节点失效时自动顺延切换下一个最快节点；
   - 输出配置默认开启 IPv4/IPv6 双栈全网卡监听（`bind-address: "*"`、`external-controller: ":9090"`）。
 - **本地历史库、3 天保护合并与 Top-N 截断**：
@@ -115,13 +115,13 @@ python update_multi_sub_config.py --help
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--workers` | `16` | 并发检测通道数（每通道独立本地端口） |
-| `--max-latency` | `1500` | 单次请求最大允许延迟（ms） |
+| `--max-latency` | `1000` | 单次请求最大允许延迟（ms） |
 | `--timeout` | `3.0` | 单次网址探测超时（秒） |
-| `--min-probe-ok` | `3` | 6 个默认探测点中至少需要达标的网址数 |
+| `--min-probe-ok` | `6` | 6 个默认探测点中至少需要达标的网址数（默认全部通过） |
 | `--required-probe-url` | `https://www.gstatic.com/generate_204` | 必过探测网址（严格 HTTP `204`，`""` 禁用） |
 | `--min-speed` | `200.0` | 最低下载速度门槛（KB/s，设为 `0` 跳过下载测速） |
 | `--speed-timeout` | `8.0` | 下载测速总超时（秒，单节点上限读取 2MB） |
-| `--geoip-min-agree` | `2` | 多源 GeoIP 国家检测至少需要一致的源数量（不一致直接剔除） |
+| `--geoip-min-agree` | `0` | 多源 GeoIP 国家检测至少需要达成一致的源数量（`<= 0` 表示超过半数一致，默认 `5/9`） |
 | `--history-ttl-days` | `3.0` | 历史节点/订阅连续不可连接保留天数（`<= 0` 不淘汰） |
 | `--history-max-fails` | `2` | 历史节点合并进 `filtered` 允许的最大连续失败次数（`< 0` 不限制） |
 | `--max-nodes` | `1000` | `filtered` 与 `all` 各自保留的排名靠前节点上限 |
