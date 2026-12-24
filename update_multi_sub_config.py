@@ -40,7 +40,7 @@ DEFAULT_PROBE_URLS: List[str] = [
 ]
 
 DEFAULT_REQUIRED_PROBE_URL = "https://www.gstatic.com/generate_204"
-DEFAULT_MIN_PROBE_OK = 6
+DEFAULT_MIN_PROBE_OK = 4
 DEFAULT_HISTORY_MAX_FAILS = 2
 
 FALLBACK_HEALTH_URL = "https://www.gstatic.com/generate_204"
