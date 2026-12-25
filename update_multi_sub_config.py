@@ -2,6 +2,7 @@ import argparse
 import base64
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -41,6 +42,8 @@ DEFAULT_PROBE_URLS: List[str] = [
 
 DEFAULT_REQUIRED_PROBE_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_MIN_PROBE_OK = 4
+DEFAULT_SCORE_THRESHOLD = 60.0
+DEFAULT_ALL_MIN_NODES = 200
 DEFAULT_HISTORY_MAX_FAILS = 2
 
 FALLBACK_HEALTH_URL = "https://www.gstatic.com/generate_204"
@@ -1156,12 +1159,119 @@ def _verify_country_multi_source(
     for code in valid_codes:
         counts[code] = counts.get(code, 0) + 1
     if counts:
-        top_cc, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+        ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+        top_cc, top_cnt = ranked[0]
+        second_cnt = ranked[1][1] if len(ranked) > 1 else 0
         if top_cnt >= req_agree:
             return top_cc, ip_addr, "ok", source_results
-    if len(set(valid_codes)) > 1:
+        if top_cnt > second_cnt:
+            return top_cc, ip_addr, "low_confidence", source_results
         return "", ip_addr, "mismatch", source_results
     return "", ip_addr, "insufficient", source_results
+
+
+def _clamp01(v: float) -> float:
+    return max(0.0, min(1.0, float(v)))
+
+
+def _compute_score_parts(
+    probe_ok: int,
+    probe_total: int,
+    min_probe_ok: int,
+    latency_ms: float,
+    max_latency_ms: int,
+    speed_kbps: Optional[float],
+    min_speed_kbps: float,
+    geo_top: int,
+    geo_valid: int,
+    geo_target: int,
+    score_threshold: float = DEFAULT_SCORE_THRESHOLD,
+) -> Dict[str, Any]:
+    """综合打分（0~100）：probe 30% + latency 30% + speed 25% + geo 15%。
+
+    各分项以原有阈值为锚点：恰好达标约 0.5~0.9 分；任一分项 < 0.25 时
+    总分上限收紧到 threshold-1，防止单项极差被其他维度完全抵消。
+    min_speed<=0 时跳过 speed 维度并重新归一化权重。
+    """
+    threshold = max(0.0, min(100.0, float(score_threshold)))
+    probe_total_i = max(1, int(probe_total))
+    probe_ok_i = max(0, min(int(probe_ok), probe_total_i))
+    quorum = max(1, int(min_probe_ok))
+    probe_part = _clamp01(0.5 * (probe_ok_i / probe_total_i) + 0.5 * min(probe_ok_i / quorum, 1.0))
+
+    lat_anchor = float(max_latency_ms) if max_latency_ms and int(max_latency_ms) > 0 else 1000.0
+    lat_val = max(1.0, float(latency_ms or lat_anchor))
+    latency_part = _clamp01(0.5 + 0.25 * math.log2(lat_anchor / lat_val))
+
+    geo_valid_i = max(0, int(geo_valid))
+    geo_top_i = max(0, min(int(geo_top), geo_valid_i))
+    geo_target_i = max(1, int(geo_target))
+    if geo_valid_i > 0:
+        geo_part = _clamp01(
+            0.5 * min(geo_top_i / geo_target_i, 1.0)
+            + 0.5 * (geo_top_i / geo_valid_i)
+        )
+    else:
+        geo_part = 0.0
+
+    parts: Dict[str, float] = {
+        "probe": probe_part,
+        "latency": latency_part,
+        "geo": geo_part,
+    }
+    weights: Dict[str, float] = {"probe": 0.30, "latency": 0.30, "geo": 0.15}
+    if min_speed_kbps and float(min_speed_kbps) > 0:
+        if speed_kbps is None or float(speed_kbps) <= 0:
+            speed_part = 0.0
+        else:
+            speed_part = _clamp01(
+                0.5 + 0.5 * math.log10(float(speed_kbps) / float(min_speed_kbps))
+            )
+        parts["speed"] = speed_part
+        weights["speed"] = 0.25
+
+    total_weight = sum(weights.values()) or 1.0
+    raw = 100.0 * sum(parts[k] * weights[k] for k in weights) / total_weight
+    if any(parts[k] < 0.25 for k in weights):
+        raw = min(raw, max(0.0, threshold - 1.0))
+    total = round(max(0.0, min(100.0, raw)), 1)
+    return {
+        "score": total,
+        "parts": {k: round(v, 3) for k, v in parts.items()},
+        "pass": total >= threshold,
+        "threshold": threshold,
+    }
+
+
+def _history_score(
+    latency_ms: float,
+    speed_kbps: float,
+    fail_count: int,
+    age_days: float,
+    max_latency_ms: int,
+    min_speed_kbps: float,
+    last_score: Optional[float],
+) -> float:
+    """历史合并节点的排序分：优先用上次实测分，再按连续失败/年龄衰减。"""
+    if last_score is not None and float(last_score) > 0:
+        base = float(last_score)
+    else:
+        computed = _compute_score_parts(
+            probe_ok=DEFAULT_MIN_PROBE_OK,
+            probe_total=len(DEFAULT_PROBE_URLS),
+            min_probe_ok=DEFAULT_MIN_PROBE_OK,
+            latency_ms=latency_ms or max_latency_ms or 1000,
+            max_latency_ms=max_latency_ms or 1000,
+            speed_kbps=speed_kbps if speed_kbps and float(speed_kbps) > 0 else None,
+            min_speed_kbps=min_speed_kbps,
+            geo_top=3,
+            geo_valid=3,
+            geo_target=5,
+        )
+        base = float(computed["score"])
+    fails = max(0, int(fail_count or 0))
+    age = max(0.0, float(age_days or 0.0))
+    return round(max(0.0, min(100.0, base * (0.92 ** fails) * (0.97 ** age))), 1)
 
 
 def _validate_probe_response(url: str, status_code: int, body_text: str) -> Tuple[bool, str, str, str]:
@@ -1231,6 +1341,7 @@ def probe_single_node(
     geoip_min_agree: int = DEFAULT_GEOIP_MIN_AGREE,
     min_probe_ok: int = DEFAULT_MIN_PROBE_OK,
     required_probe_url: str = DEFAULT_REQUIRED_PROBE_URL,
+    score_threshold: float = DEFAULT_SCORE_THRESHOLD,
 ) -> Optional[Dict[str, Any]]:
     if detail_out is not None:
         detail_out["url_results"] = []
@@ -1337,7 +1448,6 @@ def probe_single_node(
         elif err and detail_out is not None:
             detail_out["url_results"].append((host, err))
 
-    effective_min_ok = min(max(1, int(min_probe_ok)), len(urls))
     req_url = (required_probe_url or "").strip()
     enforce_req = bool(req_url and req_url in urls)
 
@@ -1355,75 +1465,43 @@ def probe_single_node(
             detail_out["reason"] = f"必过测速点不可用 ({req_host})"
         return None
 
-    if len(latencies) < effective_min_ok:
-        _inc_stat(stats, stats_lock, "probe_quorum_failed")
-        if detail_out is not None:
-            detail_out["reachable"] = False
-            detail_out["reason"] = f"连通测速点不足 ({len(latencies)}/{len(urls)} < {effective_min_ok})"
-        return None
-
+    # 硬门槛通过（required 204 OK 且至少 1 个探测成功）→reachable，
+    # 其余维度（probe 数、延迟、速度、GeoIP 一致性）全部进入打分
     if detail_out is not None:
         detail_out["reachable"] = True
         if country_code and len(country_code) == 2:
             detail_out["country_code"] = country_code
 
-    passing_urls = {u: ms for u, ms in url_latencies.items() if ms <= max_latency_ms}
-    if enforce_req and req_url not in passing_urls:
-        req_lat = url_latencies[req_url]
-        if stats is not None:
-            if stats_lock is not None:
-                with stats_lock:
-                    stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
-                    stats.setdefault("latency_exceeded_ms", []).append(req_lat)
-            else:
-                stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
-                stats.setdefault("latency_exceeded_ms", []).append(req_lat)
-        if detail_out is not None:
-            detail_out["reason"] = f"必过测速点延迟超限 {req_lat}ms > {max_latency_ms}ms"
-        return None
-
-    if len(passing_urls) < effective_min_ok:
-        min_lat = min(latencies)
-        if stats is not None:
-            if stats_lock is not None:
-                with stats_lock:
-                    stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
-                    stats.setdefault("latency_exceeded_ms", []).append(min_lat)
-            else:
-                stats["latency_exceeded"] = stats.get("latency_exceeded", 0) + 1
-                stats.setdefault("latency_exceeded_ms", []).append(min_lat)
-        if detail_out is not None:
-            detail_out["reason"] = f"达标测速点不足 ({len(passing_urls)}/{len(urls)} < {effective_min_ok}，上限 {max_latency_ms}ms)"
-        return None
-
-    avg_latency_ms = int(round(sum(passing_urls.values()) / len(passing_urls)))
+    sorted_lat = sorted(latencies)
+    n_lat = len(sorted_lat)
+    if n_lat % 2 == 1:
+        median_latency_ms = sorted_lat[n_lat // 2]
+    else:
+        median_latency_ms = int(round((sorted_lat[n_lat // 2 - 1] + sorted_lat[n_lat // 2]) / 2))
+    latency_anchor = int(max_latency_ms) if max_latency_ms and int(max_latency_ms) > 0 else int(timeout_sec * 1000) or 1000
 
     speed_kbps = 0.0
+    speed_measured: Optional[float] = None
     if min_speed_kbps > 0 and speed_url:
         with requests.Session() as speed_sess:
             speed_sess.trust_env = False
             speed_sess.proxies.update(proxies)
-            measured = _measure_download_speed_kbps(speed_sess, speed_url, speed_timeout_sec, stop_event)
+            speed_measured = _measure_download_speed_kbps(speed_sess, speed_url, speed_timeout_sec, stop_event)
         if stop_event and stop_event.is_set():
             return None
-        if measured is None:
+        if speed_measured is None:
             _inc_stat(stats, stats_lock, "speed_failed")
-            if detail_out is not None:
-                detail_out["reason"] = "下载测速失败"
-            return None
-        if measured < min_speed_kbps:
-            if stats is not None:
-                if stats_lock is not None:
-                    with stats_lock:
+        else:
+            speed_kbps = round(float(speed_measured), 1)
+            if speed_kbps < min_speed_kbps:
+                if stats is not None:
+                    if stats_lock is not None:
+                        with stats_lock:
+                            stats["speed_too_slow"] = stats.get("speed_too_slow", 0) + 1
+                            stats.setdefault("speed_too_slow_kbps", []).append(round(float(speed_measured), 1))
+                    else:
                         stats["speed_too_slow"] = stats.get("speed_too_slow", 0) + 1
-                        stats.setdefault("speed_too_slow_kbps", []).append(round(measured, 1))
-                else:
-                    stats["speed_too_slow"] = stats.get("speed_too_slow", 0) + 1
-                    stats.setdefault("speed_too_slow_kbps", []).append(round(measured, 1))
-            if detail_out is not None:
-                detail_out["reason"] = f"下载速度 {measured:.1f}KB/s < {min_speed_kbps:g}KB/s"
-            return None
-        speed_kbps = round(measured, 1)
+                        stats.setdefault("speed_too_slow_kbps", []).append(round(float(speed_measured), 1))
 
     geo_list = geoip_urls if geoip_urls is not None else DEFAULT_GEOIP_URLS
     verified_cc, verified_ip, geo_status, geo_sources = _verify_country_multi_source(
@@ -1437,17 +1515,31 @@ def probe_single_node(
     )
     if stop_event and stop_event.is_set():
         return None
-    if geo_status == "mismatch":
-        _inc_stat(stats, stats_lock, "country_mismatch")
-        if detail_out is not None:
-            detail_str = ", ".join(f"{h}={c}" for h, c in geo_sources.items())
-            detail_out["reason"] = f"多源国家检测不一致 ({detail_str})"
-        return None
-    if geo_status == "insufficient":
-        _inc_stat(stats, stats_lock, "country_insufficient")
-        if detail_out is not None:
-            effective_geo_agree = (len(geo_list) // 2 + 1) if geoip_min_agree <= 0 else max(1, min(geoip_min_agree, len(geo_list)))
-            detail_out["reason"] = f"多源国家检测有效源不足 ({len(geo_sources)}/{effective_geo_agree})"
+
+    geo_counts: Dict[str, int] = {}
+    for _code in geo_sources.values():
+        _code_u = str(_code or "").strip().upper()
+        if _code_u:
+            geo_counts[_code_u] = geo_counts.get(_code_u, 0) + 1
+    geo_valid = len(geo_sources)
+    geo_top = 0
+    geo_second = 0
+    if geo_counts:
+        _ranked = sorted(geo_counts.items(), key=lambda kv: kv[1], reverse=True)
+        geo_top = int(_ranked[0][1])
+        geo_second = int(_ranked[1][1]) if len(_ranked) > 1 else 0
+    geo_floor = min(3, max(1, len(geo_list)))
+
+    if geo_status == "mismatch" or (geo_counts and geo_top > 0 and geo_top == geo_second) or geo_top < geo_floor:
+        if geo_status == "mismatch" or geo_top == geo_second:
+            _inc_stat(stats, stats_lock, "country_mismatch")
+            if detail_out is not None:
+                detail_str = ", ".join(f"{h}={c}" for h, c in geo_sources.items())
+                detail_out["reason"] = f"多源国家检测平局/不一致 ({detail_str})"
+        else:
+            _inc_stat(stats, stats_lock, "country_insufficient")
+            if detail_out is not None:
+                detail_out["reason"] = f"多源国家检测置信不足 (top={geo_top} valid={geo_valid} floor={geo_floor})"
         return None
 
     country_code = verified_cc
@@ -1456,23 +1548,60 @@ def probe_single_node(
     if detail_out is not None:
         detail_out["country_code"] = country_code
 
-    return {
+    geo_target = (len(geo_list) // 2 + 1) if geoip_min_agree <= 0 else max(1, min(geoip_min_agree, len(geo_list)))
+    scored = _compute_score_parts(
+        probe_ok=len(latencies),
+        probe_total=len(urls),
+        min_probe_ok=min_probe_ok,
+        latency_ms=median_latency_ms,
+        max_latency_ms=latency_anchor,
+        speed_kbps=speed_measured,
+        min_speed_kbps=min_speed_kbps,
+        geo_top=geo_top,
+        geo_valid=geo_valid,
+        geo_target=geo_target,
+        score_threshold=score_threshold,
+    )
+    result = {
         "raw_name": raw_name,
-        "latency_ms": avg_latency_ms,
+        "latency_ms": int(median_latency_ms),
         "url_latencies": url_latencies,
         "speed_kbps": speed_kbps,
         "country_code": country_code,
         "ip": ip_addr,
         "node": node,
+        "score": float(scored["score"]),
+        "score_parts": dict(scored["parts"]),
+        "score_pass": bool(scored["pass"]),
+        "probe_ok_count": len(latencies),
+        "probe_total": len(urls),
+        "geo_agree_count": geo_top,
+        "geo_valid_count": geo_valid,
     }
+    if detail_out is not None:
+        detail_out["score"] = float(scored["score"])
+        detail_out["score_parts"] = dict(scored["parts"])
+        detail_out["score_pass"] = bool(scored["pass"])
+        detail_out["probe_ok_count"] = len(latencies)
+        detail_out["geo_agree_count"] = geo_top
+        if not scored["pass"]:
+            _p = scored["parts"]
+            _sp = f" speed={_p['speed']:.2f}" if "speed" in _p else ""
+            detail_out["reason"] = (
+                f"分数未达线 {scored['score']:.1f} < {scored['threshold']:g} "
+                f"(probe={_p.get('probe', 0):.2f} latency={_p.get('latency', 0):.2f}{_sp} geo={_p.get('geo', 0):.2f})"
+            )
+    return result
 
 
-def _node_perf_sort_key(latency_ms: int, speed_kbps: float, from_history: bool = False) -> tuple:
-    lat = max(int(latency_ms), 1)
-    spd = float(speed_kbps or 0.0)
-    has_speed = 0 if spd > 0 else 1
-    score = -(spd / max(float(lat), 50.0)) if spd > 0 else 0.0
-    return (1 if from_history else 0, has_speed, score, lat)
+def _node_score_sort_key(item: Dict[str, Any]) -> tuple:
+    return (
+        1 if item.get("from_history") else 0,
+        -float(item.get("score") or 0.0),
+        int(item.get("latency_ms") or 0),
+        -float(item.get("speed_kbps") or 0.0),
+        str(item.get("raw_name") or ""),
+    )
 
 
 def build_final_config(
@@ -1486,13 +1615,7 @@ def build_final_config(
         if str(item.get("country_code") or "").strip().upper() != "CN"
         and not is_unknown_country_code(str(item.get("country_code") or ""))
     ]
-    filtered_items.sort(
-        key=lambda x: _node_perf_sort_key(
-            x["latency_ms"],
-            float(x.get("speed_kbps") or 0.0),
-            bool(x.get("from_history")),
-        )
-    )
+    filtered_items.sort(key=_node_score_sort_key)
     if max_nodes > 0:
         filtered_items = filtered_items[:max_nodes]
 
@@ -1507,7 +1630,8 @@ def build_final_config(
         spd = float(item.get("speed_kbps") or 0.0)
         clean_origin = item["raw_name"]
         speed_part = f" {int(round(spd))}KB/s |" if spd > 0 else ""
-        new_name = f"[{cc_label}] {lat}ms |{speed_part} {clean_origin} #{idx}"
+        score_part = f" S{float(item.get('score') or 0):.0f} |" if item.get("score") is not None else ""
+        new_name = f"[{cc_label}] {lat}ms |{speed_part}{score_part} {clean_origin} #{idx}"
 
         p = dict(item["node"])
         p["name"] = new_name
@@ -2194,8 +2318,13 @@ def merge_history_valid_results(
     ttl_sec: float,
     default_latency_ms: int,
     max_fails: int = DEFAULT_HISTORY_MAX_FAILS,
+    min_speed_kbps: float = 0.0,
 ) -> int:
-    """将历史库中在 TTL 期限内曾通过筛选且连续失败次数未超限的节点合并进 valid_results（去重并跳过 CN 节点）。"""
+    """将历史库中在 TTL 期限内曾通过筛选且连续失败次数未超限的节点合并进 valid_results（去重并跳过 CN 节点）。
+
+    合并门槛不变（last_filtered_ok 在 TTL 内、fail_count<=max_fails）；合并节点的
+    score 由上次实测分按连续失败/年龄衰减得到，仅用于排序展示，不作额外门槛。
+    """
     valid_fps = {_proxy_fingerprint(item["node"]) for item in valid_results if isinstance(item.get("node"), dict)}
     merged_count = 0
     for fp, entry in history_nodes.items():
@@ -2217,15 +2346,31 @@ def merge_history_valid_results(
             cc = infer_country_code_from_name(raw_name)
         if is_cn_node(node, cc) or is_unknown_country_code(cc):
             continue
+        _lat = int(entry.get("last_latency_ms") or default_latency_ms)
+        _spd = float(entry.get("last_speed_kbps") or 0.0)
+        _age_days = max(0.0, (now_ts - last_fok) / 86400.0) if last_fok > 0 else 0.0
+        _ls = entry.get("last_score")
+        _hscore = _history_score(
+            _lat,
+            _spd,
+            int(entry.get("fail_count") or 0),
+            _age_days,
+            int(default_latency_ms or 1000),
+            float(min_speed_kbps or 0.0),
+            float(_ls) if _ls is not None else None,
+        )
         valid_results.append(
             {
                 "node": dict(node),
                 "raw_name": raw_name,
-                "latency_ms": int(entry.get("last_latency_ms") or default_latency_ms),
-                "speed_kbps": float(entry.get("last_speed_kbps") or 0.0),
+                "latency_ms": _lat,
+                "speed_kbps": _spd,
                 "country_code": cc or "UN",
                 "ip": "",
                 "from_history": True,
+                "score": _hscore,
+                "score_pass": True,
+                "score_parts": {},
             }
         )
         valid_fps.add(fp)
@@ -2276,18 +2421,19 @@ def main() -> None:
     grp_out.add_argument("--raw-out", default="mihomo_all.yaml", help="输出过滤前历史全量节点 YAML 路径；设为空字符串 \"\" 可禁用（默认：mihomo_all.yaml）")
     grp_out.add_argument("--raw-v2rayn-out", default="v2rayn_all.txt", help="输出过滤前历史全量节点 v2rayN Base64 订阅路径；设为空字符串 \"\" 可禁用（默认：v2rayn_all.txt）")
     grp_out.add_argument("--country-out-dir", default="countries", help="按国家拆分输出 mihomo_filtered_<CC>.yaml 与 v2rayn_filtered_<CC>.txt 的目录；设为空字符串 \"\" 可禁用（默认：countries）")
-    grp_out.add_argument("--max-nodes", type=int, default=1000, help="filtered 与 all 输出文件各自最多保留的节点数（按速度与延迟排名截取前 N 名，设 <= 0 不限制；默认：1000）")
+    grp_out.add_argument("--max-nodes", type=int, default=1000, help="filtered 最多保留的节点数（按综合分数排名截取前 N 名，设 <= 0 不限制；默认：1000）；all 按分数保留前 max(200, filtered 实际写入数量) 个（--max-nodes<=0 时不限量）")
 
     grp_probe = parser.add_argument_group("3. 连通性、延迟与下载测速")
     grp_probe.add_argument("--workers", type=int, default=16, help="并发检测线程数，每线程独占独立本地端口（默认：16，建议 8~32）")
-    grp_probe.add_argument("--max-latency", type=int, default=1000, help="单次请求最大允许真实延迟，单位 ms（默认：1000）")
+    grp_probe.add_argument("--score-threshold", type=float, default=DEFAULT_SCORE_THRESHOLD, help=f"打分通过阈值（0~100，默认：{DEFAULT_SCORE_THRESHOLD:g}）；probe 30%% + latency 30%% + speed 25%% + geo 15%%，任一分项<0.25 时总分上限收紧到阈值-1")
+    grp_probe.add_argument("--max-latency", type=int, default=1000, help="延迟评分锚点，单位 ms：中位延迟等于此值时 latency 分项约 0.5（默认：1000）")
     grp_probe.add_argument("--timeout", type=float, default=3.0, help="单节点单次网址请求超时时间，单位秒（默认：3.0）")
     grp_probe.add_argument("--probe-url", action="append", default=[], help="自定义测速网址（可多次传入；默认探测 gstatic/cloudflare/googlevideo/apple/amazonaws/github 共 6 个地址）")
-    grp_probe.add_argument("--min-probe-ok", type=int, default=DEFAULT_MIN_PROBE_OK, help=f"多测速点至少需要几个网址延迟达标才算通过（默认：{DEFAULT_MIN_PROBE_OK}）")
+    grp_probe.add_argument("--min-probe-ok", type=int, default=DEFAULT_MIN_PROBE_OK, help=f"探测分满分锚点：成功探测数达到此值时 probe 分项达标部分计满（默认：{DEFAULT_MIN_PROBE_OK}）")
     grp_probe.add_argument("--required-probe-url", default=DEFAULT_REQUIRED_PROBE_URL, help=f"必过测速网址（若在测速列表中则必须通过且达标）；设为空字符串 \"\" 可关闭（默认：{DEFAULT_REQUIRED_PROBE_URL}）")
     grp_probe.add_argument("--geoip-url", action="append", default=[], help="多源国家 IP 检测接口（可多次传入，默认 Cloudflare + country.is + geojs + ipinfo + ip.sb + ifconfig.co + ipwho.is + ipleak + ipquery 共 9 个）")
-    grp_probe.add_argument("--geoip-min-agree", type=int, default=DEFAULT_GEOIP_MIN_AGREE, help="多源国家检测至少需要几个检测源达成一致；<= 0 表示超过半数一致（默认：0，即 5/9）")
-    grp_probe.add_argument("--min-speed", type=float, default=200.0, help="最低下载速度门槛，单位 KB/s；低于此值即剔除，设为 0 可跳过下载测速（默认：200.0）")
+    grp_probe.add_argument("--geoip-min-agree", type=int, default=DEFAULT_GEOIP_MIN_AGREE, help="多源国家检测满分锚点：top 源数量达到此值时 geo 分项一致性部分计满；<= 0 表示超过半数一致（默认：0，即 5/9）；不足锚点但无平局时只扣 geo 分，最低置信度仍需至少 3 源")
+    grp_probe.add_argument("--min-speed", type=float, default=200.0, help="下载速度评分锚点，单位 KB/s：实测等于此值时 speed 分项 0.5；通过必过测速的节点都会测速，测速失败计 0 分；设为 0 可跳过下载测速并重新归一化权重（默认：200.0）")
     grp_probe.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help=f"下载测速主 URL，失败或异常响应时自动回退到 proof.ovh.net / cdn.kernel.org（默认：{DEFAULT_SPEED_URL}）")
     grp_probe.add_argument("--speed-timeout", type=float, default=8.0, help="单节点下载测速总超时时间，单位秒（默认：8.0）")
 
@@ -2621,21 +2767,18 @@ def main() -> None:
         probe_urls = [u.strip() for u in args.probe_url if u.strip()] or DEFAULT_PROBE_URLS
         geoip_urls = [u.strip() for u in args.geoip_url if u.strip()] or DEFAULT_GEOIP_URLS
         effective_geo_agree = (len(geoip_urls) // 2 + 1) if args.geoip_min_agree <= 0 else max(1, min(args.geoip_min_agree, len(geoip_urls)))
-        effective_min_ok = min(max(1, int(args.min_probe_ok)), len(probe_urls))
+        geo_floor = min(3, max(1, len(geoip_urls)))
         req_url = (args.required_probe_url or "").strip()
         req_desc = f"，必过：{req_url}" if req_url and req_url in probe_urls else ""
-        speed_desc = f"，最低下载速度 >= {args.min_speed:g} KB/s" if args.min_speed > 0 else "，跳过下载测速"
+        speed_desc = f"，下载测速锚点 {args.min_speed:g} KB/s" if args.min_speed > 0 else "，跳过下载测速"
         print(
-            f"[3/5] 并发检测 {len(proxies)} 个节点（>= {effective_min_ok}/{len(probe_urls)} 达标且延迟 <= {args.max_latency}ms{req_desc}，单次超时 {args.timeout:g}s"
-            f"{speed_desc}，多源国家校验 >= {effective_geo_agree}/{len(geoip_urls)} 一致，测速目标：{', '.join(probe_urls)}）..."
+            f"[3/5] 并发检测 {len(proxies)} 个节点（打分制 >= {args.score_threshold:g} 分{req_desc}，单次超时 {args.timeout:g}s"
+            f"{speed_desc}，延迟锚点 {args.max_latency}ms，国家最低 {geo_floor} 源无平局（满分锚点 {effective_geo_agree}/{len(geoip_urls)}），必过点失败/国家不确定直接淘汰，测速目标：{', '.join(probe_urls)}）..."
         )
         probe_stats: Dict[str, Any] = {
             "urls": {u: {"ok": 0, "fail": 0, "reasons": {}} for u in probe_urls},
             "api_switch_failed": 0,
             "required_url_failed": 0,
-            "probe_quorum_failed": 0,
-            "latency_exceeded": 0,
-            "latency_exceeded_ms": [],
             "speed_failed": 0,
             "speed_too_slow": 0,
             "speed_too_slow_kbps": [],
@@ -2643,6 +2786,7 @@ def main() -> None:
             "unknown_country_excluded": 0,
             "country_mismatch": 0,
             "country_insufficient": 0,
+            "score_buckets": {"<40": 0, "40-49": 0, "50-59": 0, "60+": 0},
         }
         stats_lock = threading.Lock()
 
@@ -2676,6 +2820,7 @@ def main() -> None:
                     geoip_min_agree=args.geoip_min_agree,
                     min_probe_ok=args.min_probe_ok,
                     required_probe_url=args.required_probe_url,
+                    score_threshold=args.score_threshold,
                 )
                 return res, node_name, detail
             finally:
@@ -2749,6 +2894,11 @@ def main() -> None:
                             detected_country_by_fp[fp] = final_cc
                 elif fp and detected_cc:
                     detected_country_by_fp[fp] = detected_cc
+                score_pass = bool(res is not None and res.get("score_pass"))
+                if res is not None and not stop_event.is_set():
+                    _sv = float(res.get("score") or 0.0)
+                    _bk = "<40" if _sv < 40 else ("40-49" if _sv < 50 else ("50-59" if _sv < 60 else "60+"))
+                    probe_stats.setdefault("score_buckets", {})[_bk] = probe_stats["score_buckets"].get(_bk, 0) + 1
                 if use_history and not stop_event.is_set():
                     if fp and fp in history["nodes"]:
                         n_entry = history["nodes"][fp]
@@ -2756,17 +2906,26 @@ def main() -> None:
                         n_entry["last_attempt"] = ts_now
                         if detected_cc:
                             n_entry["country_code"] = detected_cc
-                        if res is not None:
+                        if score_pass:
                             n_entry["last_ok"] = ts_now
                             n_entry["last_filtered_ok"] = ts_now
                             n_entry["fail_count"] = 0
                             n_entry["last_latency_ms"] = int(res["latency_ms"])
                             n_entry["last_speed_kbps"] = float(res.get("speed_kbps") or 0.0)
+                            n_entry["last_score"] = float(res.get("score") or 0.0)
+                            n_entry["last_probe_ok"] = int(res.get("probe_ok_count") or 0)
+                            n_entry["last_geo_agree"] = int(res.get("geo_agree_count") or 0)
                         else:
                             if detail.get("reachable"):
                                 n_entry["last_ok"] = ts_now
+                                if res is not None:
+                                    n_entry["last_score"] = float(res.get("score") or 0.0)
+                                    n_entry["last_latency_ms"] = int(res["latency_ms"])
+                                    n_entry["last_speed_kbps"] = float(res.get("speed_kbps") or 0.0)
+                                    n_entry["last_probe_ok"] = int(res.get("probe_ok_count") or 0)
+                                    n_entry["last_geo_agree"] = int(res.get("geo_agree_count") or 0)
                             n_entry["fail_count"] = int(n_entry.get("fail_count") or 0) + 1
-                if res:
+                if score_pass:
                     valid_results.append(res)
                     spd_str = f" {res['speed_kbps']:6.1f}KB/s |" if res.get("speed_kbps") else ""
                     detail_str = ""
@@ -2783,8 +2942,15 @@ def main() -> None:
                             detail_str = f" [{' | '.join(parts)}]"
                     sys.stdout.write("\r\033[K")
                     print(
-                        f"  ✔ [{res['country_code']}] {res['latency_ms']:4d}ms |{spd_str} {res['raw_name']} ({res['ip']}){detail_str}"
+                        f"  ✔ [{res['country_code']}] S{float(res.get('score') or 0):.0f} {res['latency_ms']:4d}ms |{spd_str} {res['raw_name']} ({res['ip']}){detail_str}"
                     )
+                    _draw_progress(force=True)
+                elif res is not None and args.verbose and not stop_event.is_set():
+                    parts = [f"{h}:{v}" for h, v in detail.get("url_results", [])]
+                    detail_str = f" [{' | '.join(parts)}]" if parts else ""
+                    reason = detail.get("reason") or "分数未达线"
+                    sys.stdout.write("\r\033[K")
+                    print(f"  ✘ {node_name} | {reason}{detail_str}")
                     _draw_progress(force=True)
                 elif args.verbose and detail and not stop_event.is_set():
                     parts = [f"{h}:{v}" for h, v in detail.get("url_results", [])]
@@ -2798,16 +2964,20 @@ def main() -> None:
         sys.stdout.write("\n")
         sys.stdout.flush()
 
-        print(f"\n[检测统计] 总计 {total_nodes} 个节点 | 最终通过 {len(valid_results)} 个：")
+        print(f"\n[检测统计] 总计 {total_nodes} 个节点 | 打分通过 {len(valid_results)} 个（阈值 {args.score_threshold:g}）：")
         for u in probe_urls:
             st = probe_stats["urls"].get(u, {"ok": 0, "fail": 0, "reasons": {}})
             reason_str = ", ".join(f"{k}:{v}" for k, v in st["reasons"].items())
             reason_part = f" ({reason_str})" if reason_str else ""
             print(f"  - {u} -> 成功 {st['ok']} | 失败 {st['fail']}{reason_part}")
+        _buckets = probe_stats.get("score_buckets", {})
+        if _buckets:
+            print(
+                f"  - 分数分布（通过打分候选）：<40:{_buckets.get('<40', 0)} | "
+                f"40-49:{_buckets.get('40-49', 0)} | 50-59:{_buckets.get('50-59', 0)} | 60+:{_buckets.get('60+', 0)}"
+            )
         if (
             probe_stats["required_url_failed"]
-            or probe_stats["probe_quorum_failed"]
-            or probe_stats["latency_exceeded"]
             or probe_stats["speed_failed"]
             or probe_stats["speed_too_slow"]
             or probe_stats["api_switch_failed"]
@@ -2816,28 +2986,20 @@ def main() -> None:
             or probe_stats["country_mismatch"]
             or probe_stats["country_insufficient"]
         ):
-            lat_list = probe_stats.get("latency_exceeded_ms", [])
-            lat_range = (
-                f"（上限 {args.max_latency}ms，实测 {min(lat_list)}~{max(lat_list)}ms）"
-                if lat_list
-                else ""
-            )
             spd_list = probe_stats.get("speed_too_slow_kbps", [])
             spd_range = (
-                f"（下限 {args.min_speed:g}KB/s，实测 {min(spd_list):g}~{max(spd_list):g}KB/s）"
+                f"（锚点 {args.min_speed:g}KB/s，低于锚点实测 {min(spd_list):g}~{max(spd_list):g}KB/s）"
                 if spd_list
                 else ""
             )
             print(
-                f"  - 其它淘汰：必过点失败 {probe_stats['required_url_failed']} | "
-                f"连通点不足 {probe_stats['probe_quorum_failed']} | "
-                f"延迟超限 {probe_stats['latency_exceeded']}{lat_range} | "
-                f"下载测速失败 {probe_stats['speed_failed']} | "
-                f"下载速度低于阈值 {probe_stats['speed_too_slow']}{spd_range} | "
+                f"  - 硬门槛淘汰：必过点失败 {probe_stats['required_url_failed']} | "
+                f"下载测速失败(计0分) {probe_stats['speed_failed']} | "
+                f"速度低于锚点 {probe_stats['speed_too_slow']}{spd_range} | "
                 f"内核切换失败 {probe_stats['api_switch_failed']} | "
                 f"中国节点剔除 {probe_stats['cn_excluded']} | "
                 f"国家未知剔除 {probe_stats['unknown_country_excluded']} | "
-                f"国家检测不一致 {probe_stats['country_mismatch']} | "
+                f"国家平局/不一致 {probe_stats['country_mismatch']} | "
                 f"国家源不足 {probe_stats['country_insufficient']}"
             )
     except KeyboardInterrupt:
@@ -2910,14 +3072,25 @@ def main() -> None:
     def _all_rank_key(n_name: str, fp: Optional[str]) -> tuple:
         if fp and fp in current_valid_by_fp:
             it = current_valid_by_fp[fp]
-            return (0, _node_perf_sort_key(it["latency_ms"], float(it.get("speed_kbps") or 0.0), False), 0.0)
+            return (0, _node_score_sort_key(it), 0.0)
         entry = history["nodes"].get(fp, {}) if (use_history and fp) else {}
         if isinstance(entry, dict):
             last_fok = float(entry.get("last_filtered_ok") or 0.0)
             if last_fok > 0:
                 lat = int(entry.get("last_latency_ms") or args.max_latency)
                 spd = float(entry.get("last_speed_kbps") or 0.0)
-                return (1, _node_perf_sort_key(lat, spd, True), -last_fok)
+                _ls = entry.get("last_score")
+                _hs = _history_score(
+                    lat,
+                    spd,
+                    int(entry.get("fail_count") or 0),
+                    max(0.0, (time.time() - last_fok) / 86400.0),
+                    int(args.max_latency or 1000),
+                    float(args.min_speed or 0.0),
+                    float(_ls) if _ls is not None else None,
+                )
+                hist_item = {"score": _hs, "latency_ms": lat, "speed_kbps": spd, "from_history": True, "raw_name": n_name}
+                return (1, _node_score_sort_key(hist_item), -last_fok)
             last_ok = float(entry.get("last_ok") or 0.0)
             fail_cnt = int(entry.get("fail_count") or 0)
             if last_ok > 0:
@@ -2936,11 +3109,39 @@ def main() -> None:
         p for p in all_output_proxies
         if (cc := _resolved_all_cc(p)) != "CN" and not is_unknown_country_code(cc)
     ]
+    # 先合并历史合格节点并生成 filtered，以其实际写入数量确定 all 的保留规模：
+    # all 上限 = max(200, filtered 实际数量)（--max-nodes<=0 表示不限量）
+    current_valid_count = len(valid_results)
+    hist_merged_count = 0
+    if use_history:
+        hist_merged_count = merge_history_valid_results(
+            valid_results=valid_results,
+            history_nodes=history["nodes"],
+            now_ts=time.time(),
+            ttl_sec=ttl_sec,
+            default_latency_ms=args.max_latency,
+            max_fails=args.history_max_fails,
+            min_speed_kbps=args.min_speed,
+        )
+
+    if not valid_results:
+        raise RuntimeError("没有任何节点通过打分与国家检测，请降低 --score-threshold / --min-speed 或检查网络。")
+
+    final_cfg = build_final_config(
+        valid_results=valid_results,
+        max_latency_ms=args.max_latency,
+        client_mixed_port=args.client_port,
+        max_nodes=args.max_nodes,
+    )
+    final_written_count = len(final_cfg["proxies"])
+
+    all_cap = 0 if args.max_nodes <= 0 else max(DEFAULT_ALL_MIN_NODES, final_written_count)
     all_total_before_cap = len(all_output_proxies)
-    if args.max_nodes > 0 and all_output_proxies:
+    if all_output_proxies:
         fps_map = all_name_to_fp if use_history else name_to_fp
         all_output_proxies.sort(key=lambda p: _all_rank_key(p["name"], fps_map.get(p["name"])))
-        all_output_proxies = all_output_proxies[:args.max_nodes]
+        if all_cap > 0:
+            all_output_proxies = all_output_proxies[:all_cap]
 
     raw_yaml_text = ""
     raw_gist_filename = ""
@@ -2952,7 +3153,7 @@ def main() -> None:
             max_latency_ms=args.max_latency,
             client_mixed_port=args.client_port,
             country_map=all_country_map,
-            max_nodes=args.max_nodes,
+            max_nodes=all_cap,
         )
         raw_written_count = len(raw_cfg["proxies"])
         cap_note = f" / 原 {all_total_before_cap} 个" if all_total_before_cap > raw_written_count else ""
@@ -2969,28 +3170,6 @@ def main() -> None:
                 raw_v2rayn_filename = args.gist_raw_v2rayn_file.strip() or os.path.basename(raw_v2rayn_abs) or "v2rayn_all.txt"
                 print(f"已写入过滤前全量 v2rayN Base64 订阅：{raw_v2rayn_abs}（保留 {raw_written_count} 个节点{cap_note}）")
 
-    current_valid_count = len(valid_results)
-    hist_merged_count = 0
-    if use_history:
-        hist_merged_count = merge_history_valid_results(
-            valid_results=valid_results,
-            history_nodes=history["nodes"],
-            now_ts=time.time(),
-            ttl_sec=ttl_sec,
-            default_latency_ms=args.max_latency,
-            max_fails=args.history_max_fails,
-        )
-
-    if not valid_results:
-        raise RuntimeError("没有任何节点通过延迟与国家检测，请调大 --max-latency / --timeout 或检查网络。")
-
-    final_cfg = build_final_config(
-        valid_results=valid_results,
-        max_latency_ms=args.max_latency,
-        client_mixed_port=args.client_port,
-        max_nodes=args.max_nodes,
-    )
-    final_written_count = len(final_cfg["proxies"])
     cap_filtered_note = f"（按排名截断前 {args.max_nodes} 名）" if len(valid_results) > final_written_count else ""
     if hist_merged_count > 0:
         print(
